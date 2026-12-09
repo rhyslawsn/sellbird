@@ -2,6 +2,7 @@
 # credentials, Git history, environments, or browser artifacts to the builder.
 **
 !Dockerfile
+!Dockerfile.railway
 !requirements.txt
 !sellbird.yaml
 !sellbird/
@@ -10,5 +11,7 @@
 !prompts/**
 !skills/
 !skills/**
+!railway/
+!railway/**
 **/__pycache__
 **/*.pyc
