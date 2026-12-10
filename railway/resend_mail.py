@@ -58,11 +58,17 @@ class ResendProvider(MailProvider):
 
     def __init__(self, config, env, *, identity: MailIdentity | None = None,
                  api_key: str | None = None, transport: httpx.AsyncBaseTransport | None = None,
-                 seen_path: Path | None = None):
+                 seen_path: Path | None = None, reply_to: str | None = None,
+                 only_to: bool = True):
         self.config = config
         self.identity = identity or identity_from_config(config)
         self.api_key = (api_key or getattr(env, "resend_api_key", "") or os.getenv("RESEND_API_KEY", "")).strip()
-        self.reply_to = os.getenv("RESEND_REPLY_TO", "").strip()
+        # None: the account-wide Reply-To (the main mailbox). An extra inbox passes "" so its
+        # replies come back to its own address.
+        self.reply_to = (os.getenv("RESEND_REPLY_TO", "") if reply_to is None else reply_to).strip()
+        # One Resend account receives for every address on it, so each inbox reads only mail
+        # addressed to it (or to its Reply-To) and leaves the rest for the others.
+        self._mine = {a.lower() for a in (self.identity.address, self.reply_to) if a} if only_to else set()
         self._transport = transport
         if seen_path is None:
             from sellbird.paths import PROJECT_ROOT
@@ -165,6 +171,16 @@ class ResendProvider(MailProvider):
         except OSError as e:
             logger.warning(f"Could not save Resend read marks: {e}")
 
+    def _addressed_to_me(self, row: dict) -> bool:
+        if not self._mine:
+            return True
+        raw = []
+        for field in ("to", "cc", "bcc"):
+            v = row.get(field) or []
+            raw += [v] if isinstance(v, str) else list(v)
+        found = {parseaddr(str(x))[1].lower() for x in raw if x}
+        return True if not found else bool(found & self._mine)   # no recipients listed: don't drop it
+
     async def get_replies(self, limit: int = 50) -> list[InboundMessage]:
         if not self.is_configured():
             raise ResendReadError("RESEND_API_KEY is not set")
@@ -188,7 +204,8 @@ class ResendProvider(MailProvider):
                     if not page.get("has_more") or not rows:
                         break
                     after = rows[-1].get("id")
-                fresh = [m for m in listed if m.get("id") and m["id"] not in seen]
+                fresh = [m for m in listed if m.get("id") and m["id"] not in seen
+                         and self._addressed_to_me(m)]
                 fresh.sort(key=lambda m: m.get("created_at") or "")
                 out: list[InboundMessage] = []
                 for row in fresh[:limit]:
