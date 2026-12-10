@@ -4,8 +4,10 @@ Applied to an upstream checkout at build time. Without SELLBIRD_ALLOW_REMOTE=1
 the dashboard behaves exactly as upstream (loopback only). With it set, the
 dashboard may bind 0.0.0.0 and answers to the hostnames in
 SELLBIRD_ALLOWED_HOSTS (comma-separated). The bearer-token requirement is
-unchanged.
+unchanged. Setting SELLBIRD_MCP_TOKEN also turns on the /mcp endpoint
+(railway/remote_mcp.py).
 """
+import shutil
 import sys
 from pathlib import Path
 
@@ -66,4 +68,11 @@ async def _skip_existing_columns(db, script):
             out = out.replace(m.group(0), "-- skipped: column already present")
     return out
 ''', encoding="utf-8")
+
+# 5. Remote MCP endpoint: same tools and agent limits as `sellbird mcp`, over HTTP at /mcp.
+# Needs SELLBIRD_MCP_TOKEN; without it the dashboard runs exactly as before.
+shutil.copy(Path(__file__).with_name("remote_mcp.py"), root / "sellbird" / "remote_mcp.py")
+sub("sellbird/dashboard.py",
+    '        uvicorn.run(app, host=bind, port=port, log_level="warning",',
+    '        uvicorn.run(__import__("sellbird.remote_mcp", fromlist=["wrap"]).wrap(app, port=port),\n                    host=bind, port=port, log_level="warning",')
 print("patched")
