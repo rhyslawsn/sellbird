@@ -108,10 +108,12 @@ sub("sellbird/web/app.js",
         <input class="form-input" id="co-s-role" value="${ce(s.role)}"></div>
     </div>
     <div class="form-group"><label class="form-label" for="co-s-company">Company <span class="hint">who the emails are written for</span></label>
-      <input class="form-input" id="co-s-company" value="${ce(s.company)}"></div>""")
+      <input class="form-input" id="co-s-company" value="${ce(s.company)}"></div>
+    <div class="form-group"><label class="form-label" for="co-s-email">Sending address <span class="hint">the From address; its domain is the one Email records checks</span></label>
+      <input class="form-input" id="co-s-email" type="email" value="${ce(s.email)}"></div>""")
 sub("sellbird/web/app.js",
     "fields = {name: v('co-s-name'), role: v('co-s-role'), tone: v('co-s-tone')};",
-    "fields = {name: v('co-s-name'), role: v('co-s-role'), company: v('co-s-company'), tone: v('co-s-tone')};")
+    "fields = {name: v('co-s-name'), role: v('co-s-role'), company: v('co-s-company'), email: v('co-s-email'), tone: v('co-s-tone')};")
 # Start the engine by itself when the dashboard boots (a redeploy or restart kills the child
 # process). Off with SELLBIRD_AUTOSTART=0. Does nothing until setup is complete.
 sub("sellbird/dashboard.py",
