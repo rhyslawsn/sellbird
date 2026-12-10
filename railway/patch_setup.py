@@ -43,8 +43,17 @@ sub("sellbird/dashboard.py",
         return f"Setup couldn't read the config: {e}"
     company = str((cfg.get("persona") or {}).get("company", "") if isinstance(cfg, dict) else "").strip()
     if company in ("Your Company", ""):
-        return ("Setup needs your company name. Fill it in on Your company (Set up, then Your company), "
-                "then press Start again.")
+        # The Your company page couldn't set persona.company (now it can). Take it from the
+        # SELLBIRD_COMPANY variable when one is set, and save it into the config.
+        named = os.environ.get("SELLBIRD_COMPANY", "").strip()
+        if not named:
+            return ("Setup needs your company name. Fill it in on Your company (Set up, then Your company), "
+                    "then press Start again.")
+        try:
+            from sellbird.offer import save_company
+            save_company(_offer_config_file(), "persona", {"company": named})
+        except Exception as e:
+            return f"Setup couldn't save the company name: {e}"
     return ""
 
 
@@ -74,4 +83,21 @@ sub("sellbird/dashboard.py",
 sub("sellbird/web/app.js",
     "if (data && data.success) showToast('Sellbird started.', 'success');",
     "if (data && data.success) showToast(data.setup ? 'Setup finished. Sellbird started.' : 'Sellbird started.', 'success');")
+
+# Your company page: let the company name be edited (it drives who the writer says it writes for).
+sub("sellbird/offer.py",
+    '"persona": {"name": str, "role": str, "tone": str},',
+    '"persona": {"name": str, "role": str, "company": str, "tone": str},')
+sub("sellbird/web/app.js",
+    """      <div class="form-group"><label class="form-label" for="co-s-role">Role</label>
+        <input class="form-input" id="co-s-role" value="${ce(s.role)}"></div>
+    </div>""",
+    """      <div class="form-group"><label class="form-label" for="co-s-role">Role</label>
+        <input class="form-input" id="co-s-role" value="${ce(s.role)}"></div>
+    </div>
+    <div class="form-group"><label class="form-label" for="co-s-company">Company <span class="hint">who the emails are written for</span></label>
+      <input class="form-input" id="co-s-company" value="${ce(s.company)}"></div>""")
+sub("sellbird/web/app.js",
+    "fields = {name: v('co-s-name'), role: v('co-s-role'), tone: v('co-s-tone')};",
+    "fields = {name: v('co-s-name'), role: v('co-s-role'), company: v('co-s-company'), tone: v('co-s-tone')};")
 print("patched")
