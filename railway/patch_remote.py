@@ -4,10 +4,8 @@ Applied to an upstream checkout at build time. Without SELLBIRD_ALLOW_REMOTE=1
 the dashboard behaves exactly as upstream (loopback only). With it set, the
 dashboard may bind 0.0.0.0 and answers to the hostnames in
 SELLBIRD_ALLOWED_HOSTS (comma-separated). The bearer-token requirement is
-unchanged. Setting SELLBIRD_MCP_TOKEN also turns on the /mcp endpoint
-(railway/remote_mcp.py).
+unchanged.
 """
-import shutil
 import sys
 from pathlib import Path
 
@@ -71,8 +69,43 @@ async def _skip_existing_columns(db, script):
 
 # 5. Remote MCP endpoint: same tools and agent limits as `sellbird mcp`, over HTTP at /mcp.
 # Needs SELLBIRD_MCP_TOKEN; without it the dashboard runs exactly as before.
+import shutil
 shutil.copy(Path(__file__).with_name("remote_mcp.py"), root / "sellbird" / "remote_mcp.py")
 sub("sellbird/dashboard.py",
     '        uvicorn.run(app, host=bind, port=port, log_level="warning",',
     '        uvicorn.run(__import__("sellbird.remote_mcp", fromlist=["wrap"]).wrap(app, port=port),\n                    host=bind, port=port, log_level="warning",')
-print("patched")
+
+# 6. Resend as a mail provider (one API key instead of SMTP + IMAP): railway/resend_mail.py.
+shutil.copy(Path(__file__).with_name("resend_mail.py"), root / "sellbird" / "integrations" / "resend_mail.py")
+sub("sellbird/integrations/mail_provider.py",
+    'NATIVE_PROVIDERS = ("gmail", "smtp", "microsoft")',
+    'NATIVE_PROVIDERS = ("gmail", "smtp", "microsoft", "resend")')
+sub("sellbird/integrations/mail_provider.py",
+    "        return MicrosoftProvider(config, env)\n    return None",
+    "        return MicrosoftProvider(config, env)\n"
+    '    if provider == "resend":\n'
+    "        from sellbird.integrations.resend_mail import ResendProvider\n"
+    "        return ResendProvider(config, env)\n    return None")
+sub("sellbird/dashboard.py",
+    'config.channels.email.provider in ("gmail", "microsoft", "smtp")',
+    'config.channels.email.provider in ("gmail", "microsoft", "smtp", "resend")')
+sub("sellbird/dashboard.py",
+    '    elif provider == "smtp":\n        provider_done = _has("SMTP_HOST", "SMTP_USERNAME", "SMTP_PASSWORD")',
+    '    elif provider == "resend":\n'
+    '        provider_done = _has("RESEND_API_KEY")\n'
+    '        provider_help = "Set RESEND_API_KEY (a full-access Resend API key) as an environment variable."\n'
+    '    elif provider == "smtp":\n        provider_done = _has("SMTP_HOST", "SMTP_USERNAME", "SMTP_PASSWORD")')
+# Environment overrides, so a host without a shell can pick the provider and From address.
+sub("sellbird/dashboard.py",
+    '        return ((cfg.get("channels") or {}).get("email") or {}).get("provider", "instantly")',
+    '        return (os.environ.get("SELLBIRD_EMAIL_PROVIDER", "").strip().lower()\n'
+    '                or ((cfg.get("channels") or {}).get("email") or {}).get("provider", "instantly"))')
+sub("sellbird/config.py",
+    "        config = SellbirdConfig(**data)\n        config._source_path = str(config_path)",
+    '        _prov = os.environ.get("SELLBIRD_EMAIL_PROVIDER", "").strip().lower()\n'
+    "        if _prov:\n"
+    '            data.setdefault("channels", {}).setdefault("email", {})["provider"] = _prov\n'
+    '        _from = os.environ.get("SELLBIRD_FROM_EMAIL", "").strip()\n'
+    "        if _from:\n"
+    '            data.setdefault("persona", {})["email"] = _from\n'
+    "        config = SellbirdConfig(**data)\n        config._source_path = str(config_path)")

@@ -30,8 +30,8 @@ COPY --chown=sellbird:sellbird prompts/ prompts/
 COPY --chown=sellbird:sellbird skills/ skills/
 COPY --chown=sellbird:sellbird sellbird.yaml .
 
-COPY railway/patch_remote.py railway/remote_mcp.py /tmp/railway/
-RUN python /tmp/railway/patch_remote.py /app && chown sellbird:sellbird /app/sellbird/remote_mcp.py && rm -rf /tmp/railway
+COPY railway/patch_remote.py railway/remote_mcp.py railway/resend_mail.py /tmp/railway/
+RUN python /tmp/railway/patch_remote.py /app && chown sellbird:sellbird /app/sellbird/remote_mcp.py /app/sellbird/integrations/resend_mail.py && rm -rf /tmp/railway
 
 USER sellbird
 ENV PATH="/home/sellbird/.local/bin:${PATH}"
