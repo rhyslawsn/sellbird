@@ -112,4 +112,30 @@ sub("sellbird/web/app.js",
 sub("sellbird/web/app.js",
     "fields = {name: v('co-s-name'), role: v('co-s-role'), tone: v('co-s-tone')};",
     "fields = {name: v('co-s-name'), role: v('co-s-role'), company: v('co-s-company'), tone: v('co-s-tone')};")
+
+# Start the engine by itself when the dashboard boots (a redeploy or restart kills the child
+# process). Off with SELLBIRD_AUTOSTART=0. Does nothing until setup is complete.
+sub("sellbird/dashboard.py",
+    '''    from sellbird import dashboard_instance
+    dashboard_instance.write(DB_PATH.parent, host=bind, port=port, instance=INSTANCE_ID)
+    try:
+        uvicorn.run(''',
+    '''    from sellbird import dashboard_instance
+    dashboard_instance.write(DB_PATH.parent, host=bind, port=port, instance=INSTANCE_ID)
+    if os.environ.get("SELLBIRD_AUTOSTART", "1") != "0":
+        import threading
+
+        def _autostart():
+            import asyncio
+            import time
+            time.sleep(10)  # let the server come up first
+            try:
+                result = asyncio.run(start_sellbird())
+                logger.info("Autostart: %s", result)
+            except Exception as e:
+                logger.warning("Autostart failed: %s", e)
+
+        threading.Thread(target=_autostart, daemon=True, name="sellbird-autostart").start()
+    try:
+        uvicorn.run(''')
 print("patched")
