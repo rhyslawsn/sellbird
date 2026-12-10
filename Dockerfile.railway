@@ -30,8 +30,8 @@ COPY --chown=sellbird:sellbird prompts/ prompts/
 COPY --chown=sellbird:sellbird skills/ skills/
 COPY --chown=sellbird:sellbird sellbird.yaml .
 
-COPY railway/patch_remote.py railway/patch_signals.py railway/patch_inboxes.py railway/patch_mentions.py railway/patch_setup.py railway/patch_tools.py railway/patch_buckets.py railway/patch_fitgate.py railway/remote_mcp.py railway/resend_mail.py railway/icp_audit.py /tmp/railway/
-RUN python /tmp/railway/patch_remote.py /app && python /tmp/railway/patch_signals.py /app && python /tmp/railway/patch_inboxes.py /app && python /tmp/railway/patch_mentions.py /app && python /tmp/railway/patch_setup.py /app && python /tmp/railway/patch_tools.py /app && python /tmp/railway/patch_buckets.py /app && python /tmp/railway/patch_fitgate.py /app && chown sellbird:sellbird /app/sellbird/remote_mcp.py /app/sellbird/integrations/resend_mail.py /app/sellbird/icp_audit.py && rm -rf /tmp/railway
+COPY railway/patch_remote.py railway/patch_signals.py railway/patch_inboxes.py railway/patch_mentions.py railway/patch_setup.py railway/patch_tools.py railway/patch_buckets.py railway/patch_fitgate.py railway/patch_pages.py railway/remote_mcp.py railway/resend_mail.py railway/icp_audit.py railway/pages_source.py /tmp/railway/
+RUN python /tmp/railway/patch_remote.py /app && python /tmp/railway/patch_signals.py /app && python /tmp/railway/patch_inboxes.py /app && python /tmp/railway/patch_mentions.py /app && python /tmp/railway/patch_setup.py /app && python /tmp/railway/patch_tools.py /app && python /tmp/railway/patch_buckets.py /app && python /tmp/railway/patch_fitgate.py /app && python /tmp/railway/patch_pages.py /app && chown sellbird:sellbird /app/sellbird/remote_mcp.py /app/sellbird/integrations/resend_mail.py /app/sellbird/icp_audit.py /app/sellbird/collectors/pages_source.py && rm -rf /tmp/railway
 
 USER sellbird
 ENV PATH="/home/sellbird/.local/bin:${PATH}"
