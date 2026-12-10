@@ -99,7 +99,7 @@ sub("sellbird/dashboard.py",
 # Your company page: let the company name be edited (it drives who the writer says it writes for).
 sub("sellbird/offer.py",
     '"persona": {"name": str, "role": str, "tone": str},',
-    '"persona": {"name": str, "role": str, "company": str, "tone": str},')
+    '"persona": {"name": str, "role": str, "company": str, "tone": str, "email": str},')
 sub("sellbird/web/app.js",
     """      <div class="form-group"><label class="form-label" for="co-s-role">Role</label>
         <input class="form-input" id="co-s-role" value="${ce(s.role)}"></div>
@@ -112,7 +112,6 @@ sub("sellbird/web/app.js",
 sub("sellbird/web/app.js",
     "fields = {name: v('co-s-name'), role: v('co-s-role'), tone: v('co-s-tone')};",
     "fields = {name: v('co-s-name'), role: v('co-s-role'), company: v('co-s-company'), tone: v('co-s-tone')};")
-
 # Start the engine by itself when the dashboard boots (a redeploy or restart kills the child
 # process). Off with SELLBIRD_AUTOSTART=0. Does nothing until setup is complete.
 sub("sellbird/dashboard.py",
@@ -138,4 +137,5 @@ sub("sellbird/dashboard.py",
         threading.Thread(target=_autostart, daemon=True, name="sellbird-autostart").start()
     try:
         uvicorn.run(''')
+
 print("patched")
