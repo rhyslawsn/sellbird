@@ -62,19 +62,44 @@ def _title_org(title: str) -> str:
     return m.group(1).strip() if m else ""
 
 
-def judge_company(row: dict) -> tuple[str, list[str]]:
+def _example_domains(items) -> set[str]:
+    out = set()
+    for item in items or []:
+        m = re.search(r"([a-z0-9-]+(?:\.[a-z0-9-]+)+)", str(item).lower())
+        if m:
+            out.add(m.group(1).removeprefix("www."))
+    return out
+
+
+def judge_company(row: dict, icp: dict | None = None) -> tuple[str, list[str]]:
+    icp = icp or {}
     text = " ".join(str(row.get(k) or "") for k in ("name", "description")).lower()
-    domain = str(row.get("domain") or "").lower()
-    sells, other = _hits(text, _SELLS), _hits(text, _NOT_A_BRAND)
+    domain = str(row.get("domain") or "").lower().removeprefix("www.")
+    if domain in _example_domains(icp.get("bad_examples")):
+        return "not_icp", ["it is on your list of bad fits"]
+    if domain in _example_domains(icp.get("good_examples")):
+        return "likely", ["it is on your list of best customers"]
     if domain.endswith(_NOT_ICP_DOMAIN_ENDS):
         return "not_icp", [f"{domain} is an academic or government site"]
+    own_out = _hits(text, tuple(str(x).lower() for x in icp.get("disqualifiers") or []))
+    if own_out:
+        return "not_icp", ["the site matches your disqualifiers: " + ", ".join(own_out[:3])]
     if not str(row.get("description") or "").strip():
         return "unknown", ["no description was read from the site"]
+    # Your own fit evidence replaces the built-in vocabulary (which is food/drink/kitchen).
+    configured = tuple(str(x).lower() for x in icp.get("fit_evidence") or [])
+    vocab = configured or _SELLS
+    sells = _hits(text, vocab)
+    # Once you've set fit evidence, only your own disqualifiers rule a company out.
+    other = [] if configured else _hits(text, _NOT_A_BRAND)
+    what = "your fit evidence" if configured else "food, drink or kitchen products"
+    if configured and sells and not other:
+        return "likely", ["the site shows your fit evidence: " + ", ".join(sells[:3])]
     if len(other) >= 2 or (other and len(sells) < 2):
-        return "not_icp", ["the site reads as " + ", ".join(other[:3]) + ", not a brand that sells food, drink or kitchen products"]
+        return "not_icp", ["the site reads as " + ", ".join(other[:3]) + f", not a match for {what}"]
     if sells:
         return "likely", ["the site mentions " + ", ".join(sells[:3])]
-    return "not_icp", ["nothing on the site says it sells food, drink or kitchen products"]
+    return "not_icp", [f"nothing on the site matches {what}"]
 
 
 def audit(company: dict, companies: list[dict], people: list[dict]) -> dict:
@@ -83,7 +108,7 @@ def audit(company: dict, companies: list[dict], people: list[dict]) -> dict:
     by_id = {c.get("id"): c for c in companies}
     c_out, verdicts = [], {}
     for c in companies:
-        v, why = judge_company(c)
+        v, why = judge_company(c, icp)
         verdicts[c.get("id")] = v
         c_out.append({"id": c.get("id"), "name": c.get("name"), "domain": c.get("domain"),
                       "verdict": v, "why": why})
@@ -94,7 +119,10 @@ def audit(company: dict, companies: list[dict], people: list[dict]) -> dict:
         cv = verdicts.get(cid, "unknown")
         why = []
         title = str(p.get("title") or "")
-        fits = _title_fits(title, keywords)
+        excluded = _title_fits(title, _title_keywords(icp.get("exclude_titles") or []))
+        fits = _title_fits(title, keywords) and not excluded
+        if excluded:
+            why.append("the title is on your never-add list")
         why.append("title fits the ICP" if fits else f"title \"{title}\" is not one of the ICP titles")
         org = _title_org(title)
         cname = str(comp.get("name") or "") + " " + str(comp.get("domain") or "")
@@ -121,8 +149,7 @@ def audit(company: dict, companies: list[dict], people: list[dict]) -> dict:
     def count(rows, key):
         return {k: sum(1 for r in rows if r["verdict"] == k) for k in key}
     return {
-        "icp": {"industries": icp.get("industries"), "titles": icp.get("titles"),
-                "company_size": icp.get("company_size"), "geography": icp.get("geography")},
+        "icp": icp,
         "summary": {"companies": count(c_out, ("likely", "unknown", "not_icp")),
                     "people": count(p_out, ("in_icp", "review", "not_icp"))},
         "companies": c_out,
