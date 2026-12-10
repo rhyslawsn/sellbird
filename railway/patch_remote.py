@@ -40,4 +40,30 @@ sub("sellbird/dashboard_auth.py",
 sub("sellbird/dashboard.py",
     "    if not auth.is_loopback(name):\n        raise DashboardSetupError(",
     '    if os.environ.get("SELLBIRD_ALLOW_REMOTE") == "1":\n        return name\n    if not auth.is_loopback(name):\n        raise DashboardSetupError(')
+# 4. Make schema upgrades re-runnable. A migration is not atomic (ALTER commits,
+# user_version is set afterwards), so a restart mid-upgrade leaves the DB stuck
+# on "duplicate column name". Skip ALTER ... ADD COLUMN for columns that exist.
+sub("sellbird/state.py",
+    "                    await db.executescript(script)\n",
+    "                    await db.executescript(await _skip_existing_columns(db, script))\n")
+p = root / "sellbird/state.py"
+p.write_text(p.read_text(encoding="utf-8") + '''
+
+import re as _re
+
+_ALTER_ADD = _re.compile(r"^[ \\t]*ALTER\\s+TABLE\\s+(\\w+)\\s+ADD\\s+COLUMN\\s+(\\w+)[^;]*;[ \\t]*$", _re.I | _re.M)
+
+
+async def _skip_existing_columns(db, script):
+    cols = {}
+    out = script
+    for m in list(_ALTER_ADD.finditer(script)):
+        table, col = m.group(1), m.group(2)
+        if table not in cols:
+            async with db.execute(f"PRAGMA table_info({table})") as cur:
+                cols[table] = {r[1] for r in await cur.fetchall()}
+        if col in cols[table]:
+            out = out.replace(m.group(0), "-- skipped: column already present")
+    return out
+''', encoding="utf-8")
 print("patched")
