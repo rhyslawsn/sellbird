@@ -71,7 +71,9 @@ def _example_domains(items) -> set[str]:
     return out
 
 
-def judge_company(row: dict, icp: dict | None = None) -> tuple[str, list[str]]:
+def hard_rules(row: dict, icp: dict | None = None) -> tuple[str, list[str]] | None:
+    """The verdicts that need no judgement: your example lists, your disqualifiers, and
+    academic or government sites. None when none of them applies."""
     icp = icp or {}
     text = " ".join(str(row.get(k) or "") for k in ("name", "description")).lower()
     domain = str(row.get("domain") or "").lower().removeprefix("www.")
@@ -84,6 +86,15 @@ def judge_company(row: dict, icp: dict | None = None) -> tuple[str, list[str]]:
     own_out = _hits(text, tuple(str(x).lower() for x in icp.get("disqualifiers") or []))
     if own_out:
         return "not_icp", ["the site matches your disqualifiers: " + ", ".join(own_out[:3])]
+    return None
+
+
+def judge_company(row: dict, icp: dict | None = None) -> tuple[str, list[str]]:
+    icp = icp or {}
+    text = " ".join(str(row.get(k) or "") for k in ("name", "description")).lower()
+    hard = hard_rules(row, icp)
+    if hard:
+        return hard
     if not str(row.get("description") or "").strip():
         return "unknown", ["no description was read from the site"]
     # Your own fit evidence replaces the built-in vocabulary (which is food/drink/kitchen).
