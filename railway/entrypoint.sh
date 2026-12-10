@@ -29,5 +29,6 @@ chown -h sellbird:sellbird /home/sellbird/.claude
 export SELLBIRD_HOME="$H"
 export SELLBIRD_ALLOW_REMOTE=1
 export SELLBIRD_ALLOWED_HOSTS="${SELLBIRD_ALLOWED_HOSTS:-${RAILWAY_PUBLIC_DOMAIN:-}}"
-cd "$H"
+# Stay in /app: `python -m sellbird` imports the package from here.
+cd /app
 exec runuser -u sellbird -- env PATH="$PATH" python -m sellbird dashboard --host 0.0.0.0 --port "${PORT:-5555}"
