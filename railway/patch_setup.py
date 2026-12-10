@@ -84,6 +84,18 @@ sub("sellbird/web/app.js",
     "if (data && data.success) showToast('Sellbird started.', 'success');",
     "if (data && data.success) showToast(data.setup ? 'Setup finished. Sellbird started.' : 'Sellbird started.', 'success');")
 
+# The engine subprocess runs with cwd = the home folder (on Railway a volume, not /app), and the
+# package is run from its source folder, not pip-installed, so `python -m sellbird` can't import
+# it from there. Put the code folder on PYTHONPATH for the child.
+sub("sellbird/dashboard.py",
+    '''    try:
+        log_handle = open(LOG_FILE, "a", encoding="utf-8")''',
+    '''    _code_dir = str(Path(__file__).resolve().parent.parent)
+    env["PYTHONPATH"] = _code_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+
+    try:
+        log_handle = open(LOG_FILE, "a", encoding="utf-8")''')
+
 # Your company page: let the company name be edited (it drives who the writer says it writes for).
 sub("sellbird/offer.py",
     '"persona": {"name": str, "role": str, "tone": str},',
