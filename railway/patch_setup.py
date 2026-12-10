@@ -140,4 +140,10 @@ sub("sellbird/dashboard.py",
     try:
         uvicorn.run(''')
 
+# Resend signs with the selector "resend", which isn't in the common list, so the Email records
+# page reported "No DKIM key" for a domain Resend had verified.
+sub("sellbird/deliverability.py",
+    '"protonmail", "protonmail2", "mandrill", "smtp", "sig1", "everlytickey1",',
+    '"protonmail", "protonmail2", "mandrill", "smtp", "sig1", "everlytickey1", "resend",')
+
 print("patched")
