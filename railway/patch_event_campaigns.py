@@ -192,8 +192,11 @@ sub("sellbird/web/index.html", '  <div id="campaigns-list"></div>\n', '''  <div 
   </div>
   <div id="campaigns-list"></div>
 ''')
-sub("sellbird/web/app.js", "case 'campaigns': loadCampaigns(); break;",
-    "case 'campaigns': loadCampaigns(); loadEventCampaigns(); break;", count=2)
+sub("sellbird/web/app.js", "    case 'campaigns': loadCampaigns(); break;\n    case 'outbox'",
+    "    case 'campaigns': loadCampaigns(); loadEventCampaigns(); break;\n    case 'outbox'")
+# The 15-second auto-refresh skips the card while you're editing it.
+sub("sellbird/web/app.js", "    case 'campaigns': loadCampaigns(); break;\n    case 'conversations'",
+    "    case 'campaigns': loadCampaigns(); loadEventCampaigns({auto: true}); break;\n    case 'conversations'")
 sub("sellbird/web/app.js", "const inLessons = ['learn_from_edits', 'lesson_confirmations'];",
     "const inLessons = ['learn_from_edits', 'lesson_confirmations'].concat(data.options.map(o => o.name).filter(n => n.startsWith('events_')));")
 js = (root / "sellbird/web/app.js")
@@ -203,9 +206,22 @@ js.write_text(js.read_text(encoding="utf-8") + r'''
 async function evPost(path, body) {
   return api(path, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body || {})});
 }
-async function loadEventCampaigns() {
+let _evDirty = false;
+function evBusy(box) {
+  // Something typed, chosen or opened in the card that a re-render would throw away.
+  return _evDirty || box.contains(document.activeElement) ||
+    !!box.querySelector('input[type=email], details[open]');
+}
+async function loadEventCampaigns(how) {
   const box = document.getElementById('ev-body');
   if (!box) return;
+  if (how && how.auto && evBusy(box)) return;
+  if (!box.dataset.evWired) {
+    box.dataset.evWired = '1';
+    box.addEventListener('input', () => { _evDirty = true; });
+    box.addEventListener('change', e => { if (!e.target.closest('.sb-switch') && e.target.type !== 'file') _evDirty = true; });
+  }
+  _evDirty = false;
   const d = await api('/api/event-campaigns');
   if (!d) { box.textContent = 'Could not load event campaigns.'; return; }
   const fields = d.fields || {};
