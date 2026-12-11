@@ -228,8 +228,29 @@ sub("sellbird/web/index.html", '  <div class="subhead">Optional</div>\n', '''  <
 
   <div class="subhead">What Sellbird has learned <span class="hint">From your Outbox edits and rejections</span></div>
   <div class="card">
-    <div id="lessons-stats" class="desc" style="margin-bottom:10px"></div>
-    <div id="lessons-list">Loading...</div>
+    <div class="settings-row" style="align-items:center">
+      <div>
+        <h3>Learn from your edits and rejections</h3>
+        <p class="desc">Sellbird turns your Outbox edits and rejections into short lessons, and the Writer follows the confirmed ones.</p>
+      </div>
+      <label class="sb-switch" title="Learn from your edits and rejections" style="justify-self:end;margin-left:auto">
+        <input type="checkbox" id="learn-toggle" onchange="toggleLearning(this.checked)">
+        <span class="sb-slider"></span>
+      </label>
+    </div>
+    <div id="lessons-body">
+      <div class="form-group" style="margin-top:12px">
+        <label class="form-label" for="lesson-confirmations">Edits needed before a lesson applies</label>
+        <div class="with-btn" style="max-width:260px">
+          <input type="number" class="form-input" id="lesson-confirmations" min="0" max="10">
+          <button class="btn btn-secondary btn-sm" onclick="saveLessonConfirmations()">Save</button>
+        </div>
+        <p class="desc" style="margin-top:2px">A lesson starts applying once this many separate edits or rejections show it. 0 = never on its own: approve each lesson yourself.</p>
+      </div>
+      <div id="lessons-stats" class="desc" style="margin:10px 0"></div>
+      <div id="lessons-list">Loading...</div>
+    </div>
+    <p class="desc" id="lessons-off" style="display:none;margin-top:8px">Off. Your edits and rejections are still recorded, but the Writer ignores what it learned until you turn this back on.</p>
   </div>
 
   <div class="subhead">Optional</div>
@@ -248,7 +269,8 @@ async function loadEngineOptions() {
   const data = await api('/api/engine-options');
   if (!data) { box.textContent = 'Could not load engine options.'; return; }
   const src = {dashboard: 'set here', env: 'from a Railway variable', default: 'default'};
-  box.innerHTML = data.options.map(o => {
+  const inLessons = ['learn_from_edits', 'lesson_confirmations'];
+  box.innerHTML = data.options.filter(o => !inLessons.includes(o.name)).map(o => {
     const meta = `<span class="hint" style="margin-left:6px">${escHtml(src[o.source] || o.source)}</span>`;
     if (o.type === 'bool') {
       return `<div class="form-group"><label class="check-line"><input type="checkbox" data-opt="${escHtml(o.name)}" ${o.value ? 'checked' : ''}> ${escHtml(o.label)}${meta}</label>
@@ -278,8 +300,15 @@ async function saveEngineOptions() {
 async function loadLessons() {
   const box = document.getElementById('lessons-list');
   if (!box) return;
-  const data = await api('/api/draft-learning');
+  const [data, opts] = await Promise.all([api('/api/draft-learning'), api('/api/engine-options')]);
   if (!data) { box.textContent = 'Could not load lessons.'; return; }
+  const opt = n => ((opts && opts.options) || []).find(o => o.name === n) || {};
+  const on = opt('learn_from_edits').value !== false;
+  document.getElementById('learn-toggle').checked = on;
+  document.getElementById('lessons-body').style.display = on ? '' : 'none';
+  document.getElementById('lessons-off').style.display = on ? 'none' : '';
+  const conf = document.getElementById('lesson-confirmations');
+  if (conf && document.activeElement !== conf) conf.value = opt('lesson_confirmations').value ?? 2;
   const st = data.stats || {};
   const need = st.threshold;
   const weeks = (st.weeks || []).slice(-6).map(w =>
@@ -322,6 +351,25 @@ async function lessonAction(id, action) {
   else showToast((r && r.message) || 'Could not change that lesson.', 'error');
 }
 
+async function saveOptions(options) {
+  return api('/api/engine-options', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                     body: JSON.stringify({options})});
+}
+
+async function toggleLearning(on) {
+  const r = await saveOptions({learn_from_edits: on});
+  if (r && r.success) showToast(on ? 'Learning from your edits is on.' : 'Learning from your edits is off.', 'success');
+  else showToast((r && r.message) || 'Could not change that.', 'error');
+  loadLessons();
+}
+
+async function saveLessonConfirmations() {
+  const r = await saveOptions({lesson_confirmations: document.getElementById('lesson-confirmations').value});
+  if (r && r.success) showToast('Saved. It applies from the next cycle.', 'success');
+  else showToast((r && r.message) || 'Could not save that.', 'error');
+  loadLessons();
+}
+
 async function clearLearnedEdits() {
   const r = await api('/api/draft-learning/clear', {method: 'POST'});
   if (r && r.success) { showToast(`Forgot ${r.removed} recorded edit(s) and lesson(s). Pinned lessons stay.`, 'success'); loadEngineOptions(); loadLessons(); }
@@ -343,4 +391,16 @@ sub("sellbird/mcp_server.py",
 
     @server.tool()
     async def setup_status(''')
+css = root / "sellbird/web/app.css"
+css.write_text(css.read_text(encoding="utf-8") + """
+/* railway/patch_learning.py: on/off switch */
+.sb-switch { position: relative; display: inline-block; width: 40px; height: 22px; flex: none; cursor: pointer; }
+.sb-switch input { opacity: 0; width: 0; height: 0; position: absolute; }
+.sb-slider { position: absolute; inset: 0; border-radius: 999px; background: #5b616b; transition: background .15s; }
+.sb-slider::before { content: ""; position: absolute; width: 16px; height: 16px; left: 3px; top: 3px; border-radius: 50%;
+  background: #f4f5f7; transition: transform .15s; box-shadow: 0 1px 2px rgba(0,0,0,.3); }
+.sb-switch input:checked + .sb-slider { background: var(--accent); }
+.sb-switch input:checked + .sb-slider::before { transform: translateX(18px); }
+.sb-switch input:focus-visible + .sb-slider { outline: 2px solid var(--accent); outline-offset: 2px; }
+""", encoding="utf-8")
 print("patched")
