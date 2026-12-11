@@ -92,6 +92,11 @@ OPTIONS: dict[str, dict] = {
         "label": "Claude usage cap (% of your plan)",
         "help": "Writing and deciding pause above this. Reading websites keeps going, and the engine rechecks every cycle.",
     },
+    "usage_daily_calls": {
+        "type": "int", "default": 200, "min": 20, "max": 10000, "env": "SELLBIRD_USAGE_DAILY_CALLS",
+        "label": "Claude calls per day",
+        "help": "Sellbird's own daily count of Claude calls; the cap above is a percent of this. Raise it to keep working past 160 a day.",
+    },
     "pause_prospecting_on_backlog": {
         "type": "bool", "default": False, "env": "SELLBIRD_PAUSE_PROSPECTING_ON_BACKLOG",
         "label": "Pause finding people when no address verifies",

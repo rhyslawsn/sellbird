@@ -50,3 +50,5 @@ Event sheets: header row found below titles; "Outreach opens"-style columns set 
 
 ## Claude usage cap (patch_usage_cap.py)
 `usage_max_percent` (Engine options, default 80) replaces the yaml-only `usage.max_daily_claude_percent`. Over the cap the cycle no longer sleeps an hour: it profiles websites (no Claude calls) and rechecks after the heartbeat interval.
+
+`usage_daily_calls` (default 200) is the daily Claude call budget the usage cap is a percent of.

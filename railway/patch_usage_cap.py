@@ -32,7 +32,7 @@ sub(M, "            if not await brain.is_within_budget(\n                max_ca
        "                continue\n",
 '''            from sellbird import engine_options
             cap = float(engine_options.get("usage_max_percent"))
-            max_calls = max(int(200 * (cap / 100)), 1)
+            max_calls = max(int(float(engine_options.get("usage_daily_calls")) * (cap / 100)), 1)
             if not await brain.is_within_budget(max_calls, max_percent=cap):
                 logger.info(
                     f"{brain.provider_label} usage cap reached ({cap:.0f}% of quota or "
