@@ -78,5 +78,16 @@ sub('''        logger.debug(f"Hunter verify failed for {email}: {_redact(e, api_
         _verifier_problem("Hunter", f"HTTP {resp.status_code} {resp.text[:120]}", api_key)
         return None
 ''')
+
+sub('''    hunter_key = _hunter_api_key()
+
+    catch_all_seen = False
+''', '''    hunter_key = _hunter_api_key()
+    if not (reoon_key or zerobounce_key or hunter_key):
+        _verifier_problem("(none)", "no REOON_API_KEY, ZEROBOUNCE_API_KEY or HUNTER_API_KEY reached the engine process; "
+                          "only the SMTP check ran")
+
+    catch_all_seen = False
+''')
 P.write_text(s, encoding="utf-8")
 print("patched")
