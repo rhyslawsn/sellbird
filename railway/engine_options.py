@@ -57,6 +57,31 @@ OPTIONS: dict[str, dict] = {
         "label": "Marketing channels: look for ad pixels and partner programs",
         "help": "Marketing channels signal: TikTok, Pinterest, LinkedIn, Snapchat and Reddit pixels, and affiliate, referral or loyalty tools.",
     },
+    "events_default_lead_days": {
+        "type": "int", "default": 0, "min": 0, "max": 180, "env": "SELLBIRD_EVENTS_LEAD_DAYS",
+        "label": "Default lead time (days)",
+        "help": "For events whose row gives no lead time. 0 lets the agent decide for each event.",
+    },
+    "events_agent_targeting": {
+        "type": "bool", "default": True, "env": "SELLBIRD_EVENTS_AGENT_TARGETING",
+        "label": "Let the agent pick who fits when a row has no keywords",
+        "help": "Off: events without industries or keywords in the sheet are skipped.",
+    },
+    "events_max_companies": {
+        "type": "int", "default": 25, "min": 1, "max": 500, "env": "SELLBIRD_EVENTS_MAX_COMPANIES",
+        "label": "Most companies per event campaign",
+        "help": "Sends still share the daily sending cap with every other campaign.",
+    },
+    "events_email_angle": {
+        "type": "bool", "default": True, "env": "SELLBIRD_EVENTS_EMAIL_ANGLE",
+        "label": "Tie the first email to the event",
+        "help": "The Writer uses the event and its angle. Off: event campaigns get ordinary first emails.",
+    },
+    "events_directory_ideas": {
+        "type": "bool", "default": True, "env": "SELLBIRD_EVENTS_DIRECTORY_IDEAS",
+        "label": "Suggest directory pages when nobody fits",
+        "help": "A web search for member lists and directories; you choose which to save to Find businesses.",
+    },
     "quiet_hours_work": {
         "type": "bool", "default": True, "env": "SELLBIRD_QUIET_HOURS_WORK",
         "label": "Keep finding people during quiet hours",

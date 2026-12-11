@@ -43,3 +43,6 @@ Signals with options show a "Settings" button on the Signals tab that jumps to t
 
 ## Configurable titles for web people search (patch_people_titles.py)
 Engine options -> "Titles to search for" (blank by default = the job titles in Who you sell to). Builds the Serper query; anyone found with a listed title is considered, from LinkedIn result titles and snippet sentences.
+
+## Event campaigns (patch_event_campaigns.py, event_campaigns.py)
+Campaigns screen -> Event campaigns card: add a Google Sheet (shared by link) or CSV; columns matched by header words, else the agent, and correctable. Each engine cycle: sources re-read every 20h; one agent call per new/changed event fills date/keywords/lead time/reach/angle; fitting new prospects are tagged with their best event (keyword fit, then reach); the Writer drafts them as "Event: <name>" campaigns with the event in the prompt. No fits -> directory page ideas (Serper) the owner can save. Settings: events_* engine options, shown in the card. Fixed rules: past events add nobody; one event campaign per company per 30 days; people in other campaigns join only when added by hand (refused while they have unsent emails). MCP: event_campaigns (read-only).
