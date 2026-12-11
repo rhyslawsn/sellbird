@@ -36,3 +36,6 @@
   confirmed by `lesson_confirmations` separate edits (engine option, default 2, 0 = approve each yourself),
   retrieved by step / industry / recipient for each draft. Dashboard card "What Sellbird has learned": approve,
   always apply (pin), edit, remove, restore; weekly "how much you change reviewed drafts". MCP: learned_lessons.
+
+## Marketing channels signal (patch_marketing.py)
+New proposed signal MARKETING_CHANNELS: email tools and newsletter signup, social links, other ad pixels and partner programs, read from the homepage the profile stage already fetches. Confirm it in the Signals tab (master switch). Engine options choose the groups: marketing_email, marketing_social, marketing_paid. Companies profiled earlier are read a few dozen per cycle once it is confirmed.

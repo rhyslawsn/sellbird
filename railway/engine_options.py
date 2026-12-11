@@ -35,6 +35,21 @@ OPTIONS: dict[str, dict] = {
         "label": "Web searches for people per cycle",
         "help": "The most owner/founder searches Scout makes in one cycle.",
     },
+    "marketing_email": {
+        "type": "bool", "default": True, "env": "SELLBIRD_MARKETING_EMAIL",
+        "label": "Marketing channels: look for email tools",
+        "help": "Marketing channels signal: Klaviyo, Mailchimp and similar tools, and newsletter signups. Applies as companies are profiled (about every 90 days).",
+    },
+    "marketing_social": {
+        "type": "bool", "default": True, "env": "SELLBIRD_MARKETING_SOCIAL",
+        "label": "Marketing channels: look for social links",
+        "help": "Marketing channels signal: which social profiles the site links to (Instagram, Facebook, TikTok...). Says they have them, not that they post.",
+    },
+    "marketing_paid": {
+        "type": "bool", "default": True, "env": "SELLBIRD_MARKETING_PAID",
+        "label": "Marketing channels: look for ad pixels and partner programs",
+        "help": "Marketing channels signal: TikTok, Pinterest, LinkedIn, Snapchat and Reddit pixels, and affiliate, referral or loyalty tools.",
+    },
     "quiet_hours_work": {
         "type": "bool", "default": True, "env": "SELLBIRD_QUIET_HOURS_WORK",
         "label": "Keep finding people during quiet hours",
