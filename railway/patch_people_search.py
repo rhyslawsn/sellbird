@@ -87,6 +87,9 @@ sub("sellbird/agents/scout.py",
         seen: set[str] = set()
 
         def add(first: str, last: str, title: str, evidence: str, url: str):
+            last = re.sub(r"[\u2019']s$", "", last).strip()
+            if not first or not last or re.search(r"[\u2019']", last.split()[-1]) and last.lower().endswith("s"):
+                return
             key_ = f"{first} {last}".lower()
             if key_ in seen or not title or re.search(r"(?i)\\b(?:former|formerly|ex-|retired|past)\\b", title):
                 return
@@ -107,6 +110,8 @@ sub("sellbird/agents/scout.py",
             title = str(item.get("title") or "")
             snippet = str(item.get("snippet") or "")
             blob = f"{title}. {snippet}"
+            if re.search(r"(?i)://(?:[\w-]+\.)*(?:instagram|facebook|tiktok|twitter|x|youtube|pinterest|reddit)\.com/", link):
+                continue  # posts and comments are too noisy; LinkedIn titles are handled below
             if not people_mod.names_business(blob, domain, company_name):
                 continue
             if "linkedin.com/in/" in link:
