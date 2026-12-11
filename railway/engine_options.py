@@ -87,6 +87,11 @@ OPTIONS: dict[str, dict] = {
         "label": "Keep finding people during quiet hours",
         "help": "Quiet hours stop only sending and replies. Finding people, profiling and drafting go on.",
     },
+    "usage_max_percent": {
+        "type": "int", "default": 80, "min": 1, "max": 100, "env": "SELLBIRD_USAGE_MAX_PERCENT",
+        "label": "Claude usage cap (% of your plan)",
+        "help": "Writing and deciding pause above this. Reading websites keeps going, and the engine rechecks every cycle.",
+    },
     "pause_prospecting_on_backlog": {
         "type": "bool", "default": False, "env": "SELLBIRD_PAUSE_PROSPECTING_ON_BACKLOG",
         "label": "Pause finding people when no address verifies",
