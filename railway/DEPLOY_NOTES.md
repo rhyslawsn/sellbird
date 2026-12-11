@@ -16,3 +16,7 @@
 - People search: when a company's own site names no ICP-matching person, Scout runs one Google search (Serper,
   `SERPER_API_KEY`) and reads the result titles/snippets for an owner or founder. `SELLBIRD_PEOPLE_SEARCH=0` turns it
   off; `SELLBIRD_PEOPLE_SEARCH_PER_CYCLE` (default 15) caps searches per Scout cycle. It never opens LinkedIn.
+- Always-on finding: quiet hours no longer put the whole engine to sleep. In quiet hours Scout, the Writer, the
+  profiler and the Analyst keep running; nothing is sent and replies wait. `SELLBIRD_QUIET_HOURS_WORK=0` restores the
+  full sleep. A backlog of prospects with no verified email is only a warning now;
+  `SELLBIRD_PAUSE_PROSPECTING_ON_BACKLOG=1` restores the one-day pause.
