@@ -9,3 +9,7 @@
 - Redeploying: push a commit, or use "Redeploy" only from a deployment that built with
   `Dockerfile.railway`. The API's redeploy action once built with the stock `Dockerfile` and
   failed on `libatomic.so.1`.
+- Browser reads (JavaScript-built directories): set `BROWSERLESS_URL` (the Browserless service's public
+  address) and `BROWSERLESS_TOKEN` on the Sellbird service. Directory pages then opens any saved page that
+  gives no businesses in a real browser, or always when its note has `[js]`. The `page_links` MCP tool uses
+  the same browser. Unset = off and nothing changes. `SELLBIRD_RENDER_LOCAL=1` uses the image's own Chromium instead.

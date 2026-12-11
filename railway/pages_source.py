@@ -8,13 +8,16 @@ businesses it links to:
     it opens up to MAX_PROFILES of the profile pages and takes the first outside website each links to.
 Your bad-fit list, academic/government sites and your disqualifiers are applied on the way in.
 Claude's fit check still runs before anyone at the company is looked up.
-Pages that need a login or build their list with JavaScript show up empty. Free; reads pages only.
+Pages that need a login show up empty. Pages that build their list with JavaScript are read in a
+real browser (Browserless, see railway/render.py) when one is set up; add [js] to a page's note to
+always use the browser for it. Free; reads pages only.
 """
 from __future__ import annotations
 
 import asyncio
 import ipaddress
 import json
+import logging
 import re
 from collections import Counter
 from pathlib import Path
@@ -23,9 +26,13 @@ from urllib.parse import urljoin, urlparse
 import httpx
 from bs4 import BeautifulSoup
 
+from sellbird.collectors import render
 from sellbird.collectors.discover import (
     Business, DiscoveryProvider, DiscoveryQuery, is_junk, name_from_domain, normalize_domain,
 )
+
+logger = logging.getLogger(__name__)
+_JS_MARK = re.compile(r"\[js\]", re.I)
 
 MAX_PAGES = 30
 MAX_PROFILES = 40
@@ -160,8 +167,9 @@ class DirectoryPages(DiscoveryProvider):
     free_tier = "unlimited"
     signup_url = "https://github.com/rhyslawsn/sellbird"  # unused: no key is needed
     env_keys = ()
-    caveat = ("Add the pages under Directory pages below. A page that needs a login, or builds its "
-              "list with JavaScript, comes back empty.")
+    caveat = ("Add the pages under Directory pages below. A page that needs a login comes back empty. "
+              "A page that builds its list with JavaScript is opened in a browser when one is set up "
+              "(BROWSERLESS_URL); otherwise it comes back empty too.")
 
     async def _get(self, client: httpx.AsyncClient, url: str) -> str:
         r = await client.get(url, headers={"User-Agent": UA, "Accept": "text/html,*/*;q=0.5"})
@@ -171,11 +179,10 @@ class DirectoryPages(DiscoveryProvider):
             raise RuntimeError(f"{url} redirected somewhere that isn't a public website")
         return r.text
 
-    async def fetch(self, client: httpx.AsyncClient, env: dict, query: DiscoveryQuery) -> list[Business]:
-        url = query.term
-        html = await self._get(client, url)
+    async def _collect(self, client: httpx.AsyncClient, url: str, html: str) -> dict[str, tuple[str, str]]:
+        """host -> (name, source page) for the businesses one page links to."""
         ext, internal, _ = _links(html, url)
-        found: dict[str, tuple[str, str]] = {}   # host -> (name, source page)
+        found: dict[str, tuple[str, str]] = {}
 
         def take(items, source):
             for link, text in items:
@@ -203,6 +210,31 @@ class DirectoryPages(DiscoveryProvider):
                         return
 
             await asyncio.gather(*(profile(u, t) for u, t in _profile_urls(internal, url)))
+        return found
+
+    async def fetch(self, client: httpx.AsyncClient, env: dict, query: DiscoveryQuery) -> list[Business]:
+        url = query.term
+        note = query.location or ""
+        force_browser = bool(_JS_MARK.search(note))
+        category = " ".join(_JS_MARK.sub("", note).split())
+        found: dict[str, tuple[str, str]] = {}
+        plain_error: Exception | None = None
+        if not force_browser:
+            try:
+                found = await self._collect(client, url, await self._get(client, url))
+            except Exception as exc:
+                plain_error = exc
+        if (force_browser or len(found) < MIN_DIRECT_LINKS) and render.enabled():
+            try:
+                rendered = await render.render_html(url)
+            except Exception as exc:
+                logger.warning("Directory pages: browser read of %s failed (%s)", url, type(exc).__name__)
+                rendered = ""
+            if rendered:
+                for host, value in (await self._collect(client, url, rendered)).items():
+                    found.setdefault(host, value)
+        if plain_error is not None and not found:
+            raise plain_error
 
         try:
             from sellbird.config import load_config
@@ -214,7 +246,7 @@ class DirectoryPages(DiscoveryProvider):
         for host, (name, source) in found.items():
             if hard_rules and (hard_rules({"domain": host, "name": name}, icp) or ("", []))[0] == "not_icp":
                 continue
-            out.append(Business(name=name, domain=host, website="https://" + host, category=query.location,
+            out.append(Business(name=name, domain=host, website="https://" + host, category=category,
                                 has_website=True, external_id=f"pages:{host}", source_url=source,
                                 provider="pages", raw_title=name))
             if len(out) >= query.limit:
