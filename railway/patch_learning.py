@@ -1,11 +1,13 @@
-"""Build-time patch: dashboard engine options, and the Writer learns from your edits.
+"""Build-time patch: dashboard engine options, and lessons learned from your draft edits.
 
 * Copies engine_options.py and draft_learning.py into the package.
-* Set up > Sending and keys gets an "Engine options" card: learn from edits, skip general
-  inboxes, people search on/off and cap, quiet-hours work, backlog pause. Values are saved in
-  the database and win over Railway variables; the engine picks them up every cycle.
-* Saving an edit in the Outbox keeps the original draft next to your version; rejecting a
-  draft keeps it as a rejection. The Writer reads the latest of both before drafting.
+* Set up > Sending and keys gets an "Engine options" card (saved values win over Railway
+  variables; the engine reloads them every cycle) and a "What Sellbird has learned" card.
+* Saving an Outbox edit or rejecting a draft is recorded with its context. Each cycle the engine
+  turns new records into short lessons; a lesson applies once enough edits confirm it
+  (lesson_confirmations, default 2; 0 = only when you approve it). The Writer gets the lessons
+  that fit the email's step, industry and recipient, plus up to two of your edits behind them.
+* Read-only MCP tool learned_lessons.
 Run last:  python patch_learning.py /app
 """
 import shutil
@@ -48,16 +50,41 @@ sub(S, 'int(os.environ.get("SELLBIRD_PEOPLE_SEARCH_PER_CYCLE", "15"))',
 sub(S, 'if _os.environ.get("SELLBIRD_SKIP_GENERAL_INBOX", "").strip().lower() in ("1", "true", "yes", "on"):',
     'if __import__("sellbird.engine_options", fromlist=["get"]).get("skip_general_inbox"):')
 
+sub(M, "            # 6a. Texts (sellbird.texting)",
+    "            # 6a0. Lessons from the owner's draft edits (sellbird.draft_learning).\n"
+    "            if not brain.paused_reason:\n"
+    "                try:\n"
+    "                    from sellbird import draft_learning\n"
+    "                    learned = await asyncio.wait_for(draft_learning.distill(brain, state), timeout=300)\n"
+    "                    if learned.get(\"read\") or learned.get(\"activated\"):\n"
+    "                        logger.info(f\"Draft learning: {learned}\")\n"
+    "                except Exception as e:\n"
+    "                    logger.warning(f\"Draft learning: this cycle's pass failed: {type(e).__name__}\")\n\n"
+    "            # 6a. Texts (sellbird.texting)")
+
 # --- writer reads the owner's edits ---------------------------------------------------
 W = "sellbird/agents/writer.py"
+sub(W, "    async def _feedback_block(self, prospect_ids: list[str]) -> str:",
+    "    async def _feedback_block(self, prospect_ids: list[str], context_prospects=None) -> str:")
+sub(W, "        prompt += await self._feedback_block([])\n",
+    "        prompt += await self._feedback_block([], context_prospects=prospects)\n")
 sub(W, '''        if not notes:
             return ""
-        lines = "\\n".join(''', '''        try:
+        lines = "\\n".join(''', '''        learned = ""
+        try:
             from sellbird import draft_learning
-            learned = await draft_learning.writer_block(self.state, fence)
+            step, ps = None, list(context_prospects or [])
+            if not ps and prospect_ids:
+                one = await self.state.get_prospect(prospect_ids[0])
+                ps, step = ([one] if one else []), 1  # one person's first email
+            inds = {(getattr(p, "industry", "") or "").strip().lower() for p in ps}
+            recs = {"inbox" if getattr(p, "is_company_inbox", False) else "person" for p in ps}
+            learned = await draft_learning.writer_block(
+                self.state, fence, step=step,
+                industry=inds.pop() if len(inds) == 1 else "",
+                recipient=recs.pop() if len(recs) == 1 else "")
         except Exception as e:
-            logger.warning(f"Writer: could not read your past edits: {e}")
-            learned = ""
+            logger.warning(f"Writer: could not read learned lessons: {e}")
         if not notes:
             return learned
         lines = "\\n".join(''')
@@ -116,6 +143,40 @@ async def engine_options_set(request: Request):
     return {"success": True, "changed": changed, "options": await engine_options.describe(state)}
 
 
+@app.get("/api/draft-learning")
+async def draft_learning_get():
+    from sellbird import draft_learning, engine_options
+    state = _state()
+    await state.init_db()
+    await engine_options.refresh(state)
+    return {"lessons": await draft_learning.lessons(state),
+            "stats": await draft_learning.stats(state)}
+
+
+@app.post("/api/draft-learning/lesson/{lesson_id}")
+async def draft_learning_lesson(lesson_id: int, request: Request):
+    refused = _yours_alone(request)
+    if refused:
+        return refused
+    from sellbird import draft_learning
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    body = body if isinstance(body, dict) else {}
+    state = _state()
+    await state.init_db()
+    try:
+        row = await draft_learning.update_lesson(state, lesson_id, str(body.get("action") or ""),
+                                                 str(body.get("text") or ""))
+    except ValueError as e:
+        return JSONResponse({"success": False, "message": str(e)}, status_code=400)
+    if row is None:
+        return JSONResponse({"success": False, "message": "No such lesson."}, status_code=404)
+    await state.log_action("lesson_changed", "dashboard", {"lesson": lesson_id, "action": body.get("action")})
+    return {"success": True, "lesson": row}
+
+
 @app.post("/api/draft-learning/clear")
 async def draft_learning_clear(request: Request):
     refused = _yours_alone(request)
@@ -165,12 +226,18 @@ sub("sellbird/web/index.html", '  <div class="subhead">Optional</div>\n', '''  <
     </div>
   </div>
 
+  <div class="subhead">What Sellbird has learned <span class="hint">From your Outbox edits and rejections</span></div>
+  <div class="card">
+    <div id="lessons-stats" class="desc" style="margin-bottom:10px"></div>
+    <div id="lessons-list">Loading...</div>
+  </div>
+
   <div class="subhead">Optional</div>
 ''')
 
 JS = "sellbird/web/app.js"
 sub(JS, "  fillRecommended('verify-recommended', ['verify', 'verify_catchall']);\n  const data = await api('/api/settings');",
-    "  fillRecommended('verify-recommended', ['verify', 'verify_catchall']);\n  loadEngineOptions();\n  const data = await api('/api/settings');")
+    "  fillRecommended('verify-recommended', ['verify', 'verify_catchall']);\n  loadEngineOptions();\n  loadLessons();\n  const data = await api('/api/settings');")
 p = root / JS
 p.write_text(p.read_text(encoding="utf-8") + r'''
 
@@ -204,14 +271,76 @@ async function saveEngineOptions() {
   });
   const r = await api('/api/engine-options', {method: 'POST', headers: {'Content-Type': 'application/json'},
                                               body: JSON.stringify({options})});
-  if (r && r.success) { showToast('Engine options saved. They apply from the next cycle.', 'success'); loadEngineOptions(); }
+  if (r && r.success) { showToast('Engine options saved. They apply from the next cycle.', 'success'); loadEngineOptions(); loadLessons(); }
   else showToast((r && r.message) || 'Could not save engine options.', 'error');
+}
+
+async function loadLessons() {
+  const box = document.getElementById('lessons-list');
+  if (!box) return;
+  const data = await api('/api/draft-learning');
+  if (!data) { box.textContent = 'Could not load lessons.'; return; }
+  const st = data.stats || {};
+  const need = st.threshold;
+  const weeks = (st.weeks || []).slice(-6).map(w =>
+    `${escHtml(w.week)}: ${Math.round(w.avg_change * 100)}% changed (${w.drafts} draft${w.drafts === 1 ? '' : 's'})`).join(' · ');
+  document.getElementById('lessons-stats').innerHTML =
+    `${st.edits || 0} edit(s) and ${st.rejections || 0} rejection(s) recorded. ` +
+    (need > 0 ? `A lesson applies once ${need} separate edit(s) show it, or when you approve it.`
+              : 'Lessons apply only when you approve them.') +
+    (weeks ? `<br>How much you change reviewed drafts, by week (should fall): ${weeks}` : '');
+  const order = {pinned: 0, active: 1, waiting: 2, replaced: 3, dismissed: 4};
+  const label = {pinned: 'Always applies', active: 'Applies', waiting: 'Waiting', replaced: 'Replaced', dismissed: 'Removed'};
+  const rows = (data.lessons || [])
+    .sort((a, b) => (order[a.status] - order[b.status]) || (b.evidence - a.evidence));
+  if (!rows.length) { box.innerHTML = '<p class="desc">Nothing yet. Edit or reject a draft in the Outbox and Sellbird will learn from it within a cycle.</p>'; return; }
+  box.innerHTML = rows.map(l => {
+    const scope = [l.step ? `email ${l.step} only` : '', l.industry ? escHtml(l.industry) + ' only' : '',
+                   l.recipient ? (l.recipient === 'inbox' ? 'general inboxes only' : 'named people only') : '']
+                  .filter(Boolean).join(', ');
+    const seen = l.status === 'waiting' && need > 0 ? `seen in ${l.evidence} of ${need} edits` : `seen in ${l.evidence} edit(s)`;
+    const btn = (a, t) => `<button class="btn btn-ghost btn-sm" onclick="lessonAction(${l.id}, '${a}')">${t}</button>`;
+    const acts = l.status === 'waiting' ? btn('approve', 'Approve') + btn('dismiss', 'Remove')
+      : l.status === 'active' ? btn('pin', 'Always apply') + btn('dismiss', 'Remove')
+      : l.status === 'pinned' ? btn('unpin', 'Unpin') + btn('dismiss', 'Remove')
+      : btn('restore', 'Restore');
+    const dim = (l.status === 'dismissed' || l.status === 'replaced') ? ' style="opacity:.55"' : '';
+    return `<div class="settings-row"${dim}><div style="flex:1">
+        <input class="form-input" id="lesson-text-${l.id}" value="${escHtml(l.text)}" onchange="lessonAction(${l.id}, 'edit')">
+        <p class="desc" style="margin-top:4px"><span class="email-tag ${l.status === 'waiting' ? 'guess' : (l.status === 'active' || l.status === 'pinned') ? 'verified' : ''}" style="margin:0">${label[l.status] || l.status}</span>
+        ${escHtml(seen)}${scope ? ' · ' + scope : ''}</p></div>
+      <div class="btn-group" style="align-self:center">${acts}</div></div>`;
+  }).join('');
+}
+
+async function lessonAction(id, action) {
+  const payload = {action};
+  if (action === 'edit') payload.text = (document.getElementById('lesson-text-' + id) || {}).value || '';
+  const r = await api('/api/draft-learning/lesson/' + id, {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                                           body: JSON.stringify(payload)});
+  if (r && r.success) { if (action !== 'edit') loadLessons(); else showToast('Lesson saved.', 'success'); }
+  else showToast((r && r.message) || 'Could not change that lesson.', 'error');
 }
 
 async function clearLearnedEdits() {
   const r = await api('/api/draft-learning/clear', {method: 'POST'});
-  if (r && r.success) { showToast(`Forgot ${r.removed} learned edit(s) and rejection(s).`, 'success'); loadEngineOptions(); }
+  if (r && r.success) { showToast(`Forgot ${r.removed} recorded edit(s) and lesson(s). Pinned lessons stay.`, 'success'); loadEngineOptions(); loadLessons(); }
   else showToast((r && r.message) || 'Could not clear learned edits.', 'error');
 }
 ''', encoding="utf-8")
+sub("sellbird/agent_policy.py",
+    '    ("GET", r"/api/today"),\n',
+    '    ("GET", r"/api/today"),\n    ("GET", r"/api/draft-learning"),\n')
+sub("sellbird/mcp_server.py",
+    '    @server.tool()\n    async def setup_status(',
+    '''    @server.tool()
+    async def learned_lessons() -> dict:
+        """What Sellbird has learned from the owner's Outbox edits and rejections: each lesson
+        with its status (waiting, active, pinned, dismissed, replaced), how many edits show it and
+        its scope, plus how much the owner changes reviewed drafts week by week. Read-only:
+        approving, pinning or removing lessons is the owner's, in the dashboard."""
+        return await read("/api/draft-learning")
+
+    @server.tool()
+    async def setup_status(''')
 print("patched")

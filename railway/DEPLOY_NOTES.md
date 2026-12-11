@@ -32,3 +32,7 @@
 - Draft learning: saving an Outbox edit keeps the original next to the edit, rejecting keeps the draft
   (table `draft_feedback`). The Writer reads the latest 6 edits and 4 rejections before drafting.
   "Forget learned edits" clears them.
+- Lessons (replaces "last 6 edits"): records are distilled each cycle into short lessons (table draft_lessons),
+  confirmed by `lesson_confirmations` separate edits (engine option, default 2, 0 = approve each yourself),
+  retrieved by step / industry / recipient for each draft. Dashboard card "What Sellbird has learned": approve,
+  always apply (pin), edit, remove, restore; weekly "how much you change reviewed drafts". MCP: learned_lessons.

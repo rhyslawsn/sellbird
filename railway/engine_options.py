@@ -13,7 +13,12 @@ OPTIONS: dict[str, dict] = {
     "learn_from_edits": {
         "type": "bool", "default": True, "env": "SELLBIRD_LEARN_FROM_EDITS",
         "label": "Learn from your edits and rejections",
-        "help": "The Writer studies how you rewrite or reject drafts and writes new ones closer to your edits.",
+        "help": "Sellbird turns your Outbox edits and rejections into short lessons (listed under What Sellbird has learned) and the Writer follows the confirmed ones.",
+    },
+    "lesson_confirmations": {
+        "type": "int", "default": 2, "min": 0, "max": 10, "env": "SELLBIRD_LESSON_CONFIRMATIONS",
+        "label": "Edits needed before a lesson applies",
+        "help": "A lesson learned from your edits starts applying once this many separate edits or rejections show it. 0 = never on its own: approve each lesson yourself.",
     },
     "skip_general_inbox": {
         "type": "bool", "default": False, "env": "SELLBIRD_SKIP_GENERAL_INBOX",
