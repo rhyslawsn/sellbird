@@ -42,4 +42,4 @@ New proposed signal MARKETING_CHANNELS: email tools and newsletter signup, socia
 Signals with options show a "Settings" button on the Signals tab that jumps to those options (SIGNAL_SETTINGS map in app.js) and highlights them.
 
 ## Configurable titles for web people search (patch_people_titles.py)
-Engine options -> "Titles to search for" (default: owner, founder, president, CEO, managing director). Builds the Serper query; anyone found with a listed title is considered, from LinkedIn result titles and snippet sentences.
+Engine options -> "Titles to search for" (blank by default = the job titles in Who you sell to). Builds the Serper query; anyone found with a listed title is considered, from LinkedIn result titles and snippet sentences.

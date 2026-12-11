@@ -24,9 +24,9 @@ EO = '__import__("sellbird.engine_options", fromlist=["x"])'
 
 sub(S, '''json_body={"q": f'"{name}" (owner OR founder OR president OR CEO OR "managing director")', "num": 10},''',
     '''json_body={"q": f'"{name}" (' + " OR ".join(
-                (f'"{t}"' if " " in t else t) for t in ''' + EO + '''.titles()) + ")", "num": 10},''')
+                (f'"{t}"' if " " in t else t) for t in ''' + EO + '''.titles(self.config.icp.titles)) + ")", "num": 10},''')
 sub(S, '"rank": people_mod.owner_rank(title, owner), "source": "search",',
-    '"rank": people_mod.owner_rank(title, owner), "source": "search", "wanted": ' + EO + '.title_wanted(title),')
+    '"rank": people_mod.owner_rank(title, owner), "source": "search", "wanted": ' + EO + '.title_wanted(title, self.config.icp.titles),')
 sub(S, '(m.get("owner") and self._icp_wants_owner())',
     '(m.get("owner") and self._icp_wants_owner()) or m.get("wanted")')
 sub(S, 'if not (self._title_matches_icp(title) or (owner and self._icp_wants_owner())):',
@@ -36,7 +36,7 @@ sub(S, '''                for p in found:
                     add(p["first_name"], p["last_name"], p.get("title", ""), blob, link)
 ''', '''                for p in found:
                     add(p["first_name"], p["last_name"], p.get("title", ""), blob, link)
-                for t in ''' + EO + '''.titles():
+                for t in ''' + EO + '''.titles(self.config.icp.titles):
                     tt = re.escape(t)
                     nm = r"[A-Z][\\w\\u2019'.-]+(?:\\s+[A-Z][\\w\\u2019'.-]+){1,2}"
                     for m2 in re.finditer(rf"(?P<n>{nm})\\s*[,\\u2013\\u2014-]\\s*(?:the\\s+)?(?P<t>(?i:{tt}))\\b|\\b(?P<t2>(?i:{tt}))\\s*[:,\\u2013\\u2014-]?\\s*(?P<n2>{nm})", blob):

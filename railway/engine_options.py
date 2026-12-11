@@ -37,10 +37,10 @@ OPTIONS: dict[str, dict] = {
         "help": "The most people searches Scout makes in one cycle.",
     },
     "people_search_titles": {
-        "type": "text", "default": "owner, founder, president, CEO, managing director",
+        "type": "text", "default": "",
         "env": "SELLBIRD_PEOPLE_SEARCH_TITLES",
         "label": "Titles to search for",
-        "help": "Comma-separated. The web search looks for these at each company (for example: owner, founder, head of marketing, brand manager). Anyone found with one of these titles is considered.",
+        "help": "Leave blank to use the job titles in Who you sell to. Or list your own, comma-separated (for example: owner, head of marketing, brand manager). Anyone found with one of these titles is considered.",
     },
     "marketing_email": {
         "type": "bool", "default": True, "env": "SELLBIRD_MARKETING_EMAIL",
@@ -79,8 +79,6 @@ def _parse(name: str, raw: str):
     if spec["type"] == "text":
         value = ", ".join(x for x in re.split(r"[,;\n]+", str(raw)) if x.strip() and x.strip())
         value = ", ".join(x.strip() for x in value.split(",") if x.strip())[:300]
-        if not value:
-            raise ValueError(f"{name} can't be empty")
         return value
     raw = str(raw).strip().lower()
     if spec["type"] == "bool":
@@ -104,15 +102,20 @@ def _resolve(name: str):
     return spec["default"], "default"
 
 
-def titles() -> list[str]:
-    """The configured titles to search for, as a clean list."""
-    return [x.strip() for x in str(get("people_search_titles")).split(",") if x.strip()]
+def titles(icp_titles=None) -> list[str]:
+    """Titles to search for: the ones set here, else the job titles in Who you sell to,
+    else owner and founder."""
+    own = [x.strip() for x in str(get("people_search_titles")).split(",") if x.strip()]
+    if own:
+        return own
+    icp = [str(x).strip() for x in (icp_titles or []) if str(x).strip()]
+    return icp or ["owner", "founder"]
 
 
-def title_wanted(title: str) -> bool:
-    """True when a person's title contains one of the configured titles."""
+def title_wanted(title: str, icp_titles=None) -> bool:
+    """True when a person's title contains one of the titles to search for."""
     low = (title or "").lower()
-    return any(re.search(r"(?<![a-z])" + re.escape(x.lower()) + r"(?![a-z])", low) for x in titles())
+    return any(re.search(r"(?<![a-z])" + re.escape(x.lower()) + r"(?![a-z])", low) for x in titles(icp_titles))
 
 
 def get(name: str):
