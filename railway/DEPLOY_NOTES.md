@@ -20,3 +20,7 @@
   profiler and the Analyst keep running; nothing is sent and replies wait. `SELLBIRD_QUIET_HOURS_WORK=0` restores the
   full sleep. A backlog of prospects with no verified email is only a warning now;
   `SELLBIRD_PAUSE_PROSPECTING_ON_BACKLOG=1` restores the one-day pause.
+- Verifier failures: a verifier that answers with an error (bad key, no credits) is now logged once per run as
+  "Email verifier <name> gave no answer: ..." (never the key). Otherwise addresses silently stay 'guess'.
+- General inboxes: `SELLBIRD_SKIP_GENERAL_INBOX=1` stops Scout from using info@/hello@/office@ addresses when a
+  company's site names nobody. Named people only. Off by default.
