@@ -207,6 +207,12 @@ async function evPost(path, body) {
   return api(path, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body || {})});
 }
 let _evDirty = false;
+// A column number as the sheet shows it: 0 -> A, 25 -> Z, 26 -> AA.
+function evCol(i) {
+  let s = '';
+  for (let n = i + 1; n > 0; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(65 + (n - 1) % 26) + s;
+  return s;
+}
 function evBusy(box) {
   // Something typed, chosen or opened in the card that a re-render would throw away.
   return _evDirty || box.contains(document.activeElement) ||
@@ -227,7 +233,7 @@ async function loadEventCampaigns(how) {
   const fields = d.fields || {};
   const src = (d.sources || []).map(s => {
     const opts = (cur) => '<option value="">(none)</option>' + (s.headers || []).map((h, i) =>
-      `<option value="${i}" ${cur === i ? 'selected' : ''}>${escHtml(h || ('Column ' + (i + 1)))}</option>`).join('');
+      `<option value="${i}" ${cur === i ? 'selected' : ''}>${escHtml(evCol(i) + (h ? ': ' + h : ''))}</option>`).join('');
     const map = (s.headers || []).length ? '<div class="ev-map">' + Object.keys(fields).map(f =>
       `<label class="ev-field">${escHtml(fields[f])}<select class="form-input" data-evmap="${escHtml(f)}">${opts(s.mapping[f])}</select></label>`).join('') +
       `<button class="btn btn-secondary btn-sm" onclick="evSaveMapping(${jsq(s.id)}, this)">Save columns</button>` +
