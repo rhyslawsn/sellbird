@@ -26,3 +26,9 @@
   company's site names nobody. Named people only. Off by default.
 - Keys saved in the dashboard live in the volume's .env; the engine now loads that file at start (real env vars
   still win). Before this, a verifier key could show as set in the dashboard yet never reach the engine.
+- Engine options card (Set up > Sending and keys): learn from edits, skip general inboxes, people search on/off and
+  per-cycle cap, quiet-hours work, backlog pause. Saved in the database as `opt_<name>`; they win over the Railway
+  variables of the same meaning and apply from the next cycle. Owner sign-in only.
+- Draft learning: saving an Outbox edit keeps the original next to the edit, rejecting keeps the draft
+  (table `draft_feedback`). The Writer reads the latest 6 edits and 4 rejections before drafting.
+  "Forget learned edits" clears them.

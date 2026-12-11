@@ -1,0 +1,117 @@
+"""Engine options you can change in the dashboard (Set up, Sending and keys, Engine options).
+
+Each option is stored in the settings table as ``opt_<name>``. The value saved in the
+dashboard wins. Otherwise a Railway/env variable is used, otherwise the default. The engine
+reloads them at the start of every cycle, so a change applies from the next cycle with no
+restart or redeploy.
+"""
+from __future__ import annotations
+
+import os
+
+OPTIONS: dict[str, dict] = {
+    "learn_from_edits": {
+        "type": "bool", "default": True, "env": "SELLBIRD_LEARN_FROM_EDITS",
+        "label": "Learn from your edits and rejections",
+        "help": "The Writer studies how you rewrite or reject drafts and writes new ones closer to your edits.",
+    },
+    "skip_general_inbox": {
+        "type": "bool", "default": False, "env": "SELLBIRD_SKIP_GENERAL_INBOX",
+        "label": "Skip general inboxes",
+        "help": "Never fall back to addresses like info@, hello@ or office@ when a company's site names nobody. Named people only.",
+    },
+    "people_search": {
+        "type": "bool", "default": True, "env": "SELLBIRD_PEOPLE_SEARCH",
+        "label": "Search the web for owners and founders",
+        "help": "When a company's own site names nobody, look up its owner or founder with a web search (uses your Serper key).",
+    },
+    "people_search_per_cycle": {
+        "type": "int", "default": 15, "min": 0, "max": 100, "env": "SELLBIRD_PEOPLE_SEARCH_PER_CYCLE",
+        "label": "Web searches for people per cycle",
+        "help": "The most owner/founder searches Scout makes in one cycle.",
+    },
+    "quiet_hours_work": {
+        "type": "bool", "default": True, "env": "SELLBIRD_QUIET_HOURS_WORK",
+        "label": "Keep finding people during quiet hours",
+        "help": "Quiet hours stop only sending and replies. Finding people, profiling and drafting go on.",
+    },
+    "pause_prospecting_on_backlog": {
+        "type": "bool", "default": False, "env": "SELLBIRD_PAUSE_PROSPECTING_ON_BACKLOG",
+        "label": "Pause finding people when no address verifies",
+        "help": "Stop prospecting for about a day once 20+ new prospects in a day have no verified email.",
+    },
+}
+
+_TRUE = ("1", "true", "yes", "on")
+_FALSE = ("0", "false", "no", "off")
+_saved: dict[str, str] = {}
+
+
+def _parse(name: str, raw: str):
+    spec = OPTIONS[name]
+    raw = str(raw).strip().lower()
+    if spec["type"] == "bool":
+        if raw in _TRUE:
+            return True
+        if raw in _FALSE:
+            return False
+        raise ValueError(f"{name} must be on or off")
+    value = int(raw)
+    return max(spec.get("min", value), min(spec.get("max", value), value))
+
+
+def _resolve(name: str):
+    spec = OPTIONS[name]
+    for source, raw in (("dashboard", _saved.get(name, "")), ("env", os.environ.get(spec["env"], ""))):
+        if str(raw).strip():
+            try:
+                return _parse(name, raw), source
+            except (ValueError, TypeError):
+                pass
+    return spec["default"], "default"
+
+
+def get(name: str):
+    """The current value of one option (dashboard, then env, then default)."""
+    return _resolve(name)[0]
+
+
+async def refresh(state) -> None:
+    """Reload the dashboard's saved values. Never raises."""
+    global _saved
+    fresh = {}
+    for name in OPTIONS:
+        try:
+            fresh[name] = await state.get_setting(f"opt_{name}", "")
+        except Exception:
+            return
+    _saved = fresh
+
+
+async def describe(state) -> list[dict]:
+    await refresh(state)
+    out = []
+    for name, spec in OPTIONS.items():
+        value, source = _resolve(name)
+        item = {"name": name, "type": spec["type"], "label": spec["label"], "help": spec["help"],
+                "value": value, "default": spec["default"], "source": source}
+        if spec["type"] == "int":
+            item.update(min=spec.get("min"), max=spec.get("max"))
+        out.append(item)
+    return out
+
+
+async def save(state, values: dict) -> list[str]:
+    """Save values from the dashboard. Returns the names changed; raises ValueError on bad input."""
+    changed = []
+    for name, raw in (values or {}).items():
+        if name not in OPTIONS:
+            raise ValueError(f"unknown option: {name}")
+        if isinstance(raw, bool):
+            raw = "on" if raw else "off"
+        value = _parse(name, str(raw))
+        stored = ("on" if value else "off") if OPTIONS[name]["type"] == "bool" else str(value)
+        await state.set_setting(f"opt_{name}", stored)
+        changed.append(name)
+    await refresh(state)
+    return changed
