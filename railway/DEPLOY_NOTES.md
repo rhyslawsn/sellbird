@@ -40,3 +40,6 @@
 ## Marketing channels signal (patch_marketing.py)
 New proposed signal MARKETING_CHANNELS: email tools and newsletter signup, social links, other ad pixels and partner programs, read from the homepage the profile stage already fetches. Confirm it in the Signals tab (master switch). Engine options choose the groups: marketing_email, marketing_social, marketing_paid. Companies profiled earlier are read a few dozen per cycle once it is confirmed.
 Signals with options show a "Settings" button on the Signals tab that jumps to those options (SIGNAL_SETTINGS map in app.js) and highlights them.
+
+## Configurable titles for web people search (patch_people_titles.py)
+Engine options -> "Titles to search for" (default: owner, founder, president, CEO, managing director). Builds the Serper query; anyone found with a listed title is considered, from LinkedIn result titles and snippet sentences.

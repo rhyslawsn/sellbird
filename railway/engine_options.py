@@ -8,6 +8,7 @@ restart or redeploy.
 from __future__ import annotations
 
 import os
+import re
 
 OPTIONS: dict[str, dict] = {
     "learn_from_edits": {
@@ -27,13 +28,19 @@ OPTIONS: dict[str, dict] = {
     },
     "people_search": {
         "type": "bool", "default": True, "env": "SELLBIRD_PEOPLE_SEARCH",
-        "label": "Search the web for owners and founders",
-        "help": "When a company's own site names nobody, look up its owner or founder with a web search (uses your Serper key).",
+        "label": "Search the web for people by title",
+        "help": "When a company's own site names nobody who fits, look up the titles below with a web search (uses your Serper key).",
     },
     "people_search_per_cycle": {
         "type": "int", "default": 15, "min": 0, "max": 100, "env": "SELLBIRD_PEOPLE_SEARCH_PER_CYCLE",
         "label": "Web searches for people per cycle",
-        "help": "The most owner/founder searches Scout makes in one cycle.",
+        "help": "The most people searches Scout makes in one cycle.",
+    },
+    "people_search_titles": {
+        "type": "text", "default": "owner, founder, president, CEO, managing director",
+        "env": "SELLBIRD_PEOPLE_SEARCH_TITLES",
+        "label": "Titles to search for",
+        "help": "Comma-separated. The web search looks for these at each company (for example: owner, founder, head of marketing, brand manager). Anyone found with one of these titles is considered.",
     },
     "marketing_email": {
         "type": "bool", "default": True, "env": "SELLBIRD_MARKETING_EMAIL",
@@ -69,6 +76,12 @@ _saved: dict[str, str] = {}
 
 def _parse(name: str, raw: str):
     spec = OPTIONS[name]
+    if spec["type"] == "text":
+        value = ", ".join(x for x in re.split(r"[,;\n]+", str(raw)) if x.strip() and x.strip())
+        value = ", ".join(x.strip() for x in value.split(",") if x.strip())[:300]
+        if not value:
+            raise ValueError(f"{name} can't be empty")
+        return value
     raw = str(raw).strip().lower()
     if spec["type"] == "bool":
         if raw in _TRUE:
@@ -89,6 +102,17 @@ def _resolve(name: str):
             except (ValueError, TypeError):
                 pass
     return spec["default"], "default"
+
+
+def titles() -> list[str]:
+    """The configured titles to search for, as a clean list."""
+    return [x.strip() for x in str(get("people_search_titles")).split(",") if x.strip()]
+
+
+def title_wanted(title: str) -> bool:
+    """True when a person's title contains one of the configured titles."""
+    low = (title or "").lower()
+    return any(re.search(r"(?<![a-z])" + re.escape(x.lower()) + r"(?![a-z])", low) for x in titles())
 
 
 def get(name: str):
