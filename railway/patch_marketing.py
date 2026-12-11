@@ -63,4 +63,31 @@ sub("sellbird/pipeline.py", '''    pending = await state.companies_needing_profi
         return 0, 0, ""
 ''')
 
+
+# --- dashboard: a signal's "Settings" button jumps to its options ------------------------
+sub("sellbird/web/app.js", "function sigRow(sig) {\n", """// Signals that have options under Settings, and which options.
+const SIGNAL_SETTINGS = {
+  MARKETING_CHANNELS: ['marketing_email', 'marketing_social', 'marketing_paid'],
+};
+function goSignalSettings(code) {
+  const names = SIGNAL_SETTINGS[code] || [];
+  goFix('settings', 'optrow-' + names[0]);
+  setTimeout(() => names.forEach(n => {
+    const el = document.getElementById('optrow-' + n);
+    if (el) { el.classList.add('opt-flash'); setTimeout(() => el.classList.remove('opt-flash'), 2500); }
+  }), 400);
+}
+
+function sigRow(sig) {
+""")
+sub("sellbird/web/app.js", """    '<div class="sig-decide">' + decide + '</div>' +""",
+    """    '<div class="sig-decide">' + decide +
+      (SIGNAL_SETTINGS[sig.code] ? '<button class="btn btn-ghost btn-sm" onclick="goSignalSettings(' + jsq(sig.code) +
+        ')">Settings</button>' : '') + '</div>' +""")
+sub("sellbird/web/app.js", """      return `<div class="form-group"><label class="check-line"><input type="checkbox" data-opt=""",
+    """      return `<div class="form-group" id="optrow-${escHtml(o.name)}"><label class="check-line"><input type="checkbox" data-opt=""")
+sub("sellbird/web/app.js", """    return `<div class="form-group"><label class="form-label" for="opt-${escHtml(o.name)}">""",
+    """    return `<div class="form-group" id="optrow-${escHtml(o.name)}"><label class="form-label" for="opt-${escHtml(o.name)}">""")
+css = root / "sellbird/web/app.css"
+css.write_text(css.read_text(encoding="utf-8") + "\n.opt-flash{background:rgba(250,204,21,.18);outline:2px solid rgba(250,204,21,.6);border-radius:8px;transition:background .4s}\n", encoding="utf-8")
 print("patched")
