@@ -24,3 +24,5 @@
   "Email verifier <name> gave no answer: ..." (never the key). Otherwise addresses silently stay 'guess'.
 - General inboxes: `SELLBIRD_SKIP_GENERAL_INBOX=1` stops Scout from using info@/hello@/office@ addresses when a
   company's site names nobody. Named people only. Off by default.
+- Keys saved in the dashboard live in the volume's .env; the engine now loads that file at start (real env vars
+  still win). Before this, a verifier key could show as set in the dashboard yet never reach the engine.
