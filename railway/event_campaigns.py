@@ -26,15 +26,19 @@ from datetime import date, datetime, timedelta, timezone
 
 logger = logging.getLogger("sellbird.event_campaigns")
 
-FIELDS = ("event", "date", "keywords", "lead_days", "angle")
-FIELD_LABELS = {"event": "Event", "date": "Date", "keywords": "Industries / keywords",
-                "lead_days": "Lead time (days)", "angle": "Angle or notes"}
-_HEADER_HINTS = (  # checked in this order: "Date" before "Event" so "Day" columns land right
-    ("date", r"\bdate\b|\bwhen\b|\bstarts?\b|\bday of\b"),
-    ("lead_days", r"\blead\b|days? before|\bnotice\b|\badvance\b"),
-    ("keywords", r"industr|keyword|\btags?\b|categor|sector|audience|target|niche|\bproducts?\b|\bfor\b"),
-    ("angle", r"angle|\bnotes?\b|\bideas?\b|pitch|hook|descri|theme|\bwhy\b"),
-    ("event", r"event|\bname\b|title|occasion|holiday|\bday\b|moment"),
+FIELDS = ("event", "date", "starts", "keywords", "lead_days", "angle")
+FIELD_LABELS = {"event": "Event", "date": "Date", "starts": "Outreach starts (date)",
+                "keywords": "Industries / keywords", "lead_days": "Lead time (days)", "angle": "Angle or notes"}
+# Fields are matched in this order, each by its patterns in priority order, so a sheet with
+# both "Feature window" and "Feature publish dates" gets the window as the event's date.
+_HEADER_HINTS = (
+    ("starts", (r"outreach (opens|starts?|begins?)", r"(start|begin) outreach|outreach date|pitch by|contact by")),
+    ("lead_days", (r"lead[ -]?time|days? before", r"\blead\b|\bnotice\b|\badvance\b")),
+    ("date", (r"^(event )?date$", r"\bwindow\b", r"\bdates?\b", r"\bwhen\b|\bday of\b")),
+    ("keywords", (r"industr|keyword", r"sponsor\w* categor", r"categor|sector|audience|target|niche|\btags?\b")),
+    ("event", (r"\bevents?\b", r"hero feature|\bfeature\b|campaign", r"\btitle\b|\bname\b",
+               r"holiday|occasion|moment", r"\bmonth\b")),
+    ("angle", (r"\bangle\b", r"package|opportunit", r"\bnotes?\b|\bideas?\b|pitch|hook|descri|theme|\bwhy\b")),
 )
 SYNC_EVERY = timedelta(hours=20)
 COMPANY_GAP_DAYS = 30
@@ -64,6 +68,7 @@ async def _ensure(db) -> None:
     await db.execute("""CREATE TABLE IF NOT EXISTS event_items (
         id TEXT PRIMARY KEY, source_id TEXT, row_key TEXT, present INTEGER DEFAULT 1,
         enabled INTEGER DEFAULT 1, name TEXT DEFAULT '', raw_date TEXT DEFAULT '', date TEXT DEFAULT '',
+        raw_starts TEXT DEFAULT '', starts TEXT DEFAULT '',
         keywords TEXT DEFAULT '', lead_days INTEGER, angle TEXT DEFAULT '', row_hash TEXT DEFAULT '',
         ai_json TEXT DEFAULT '', ai_hash TEXT DEFAULT '', ideas_json TEXT DEFAULT '',
         campaign_ids_json TEXT DEFAULT '[]', updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -71,6 +76,11 @@ async def _ensure(db) -> None:
     await db.execute("""CREATE TABLE IF NOT EXISTS event_prospects (
         event_id TEXT, prospect_id TEXT, company_id TEXT DEFAULT '', manual INTEGER DEFAULT 0,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (event_id, prospect_id))""")
+    for col in ("raw_starts", "starts"):  # tables made before outreach-start dates existed
+        try:
+            await db.execute(f"ALTER TABLE event_items ADD COLUMN {col} TEXT DEFAULT ''")
+        except Exception:
+            pass
 
 
 async def _rows(state, sql, params=()):
@@ -117,22 +127,33 @@ async def fetch_sheet(url: str) -> str:
     return text
 
 
-def parse_csv(text: str) -> tuple[list[str], list[list[str]]]:
-    rows = [r for r in csv.reader(io.StringIO((text or "").lstrip("﻿"))) if any(c.strip() for c in r)]
+def parse_csv(text: str) -> tuple[list[str], list[list[str]], int | None]:
+    """(headers, data rows, year hint). The header row is the first of the top rows that
+    labels several columns, so a title or note above it is skipped."""
+    rows = [r for r in csv.reader(io.StringIO((text or "").lstrip("\ufeff"))) if any(c.strip() for c in r)]
     if not rows:
-        return [], []
-    return [h.strip() for h in rows[0]], rows[1:]
+        return [], [], None
+    head = 0
+    for i, r in enumerate(rows[:12]):
+        filled = [c for c in r if c.strip()]
+        if len(filled) >= 3 and all(len(c) <= 80 for c in filled):
+            head = i
+            break
+    years = re.findall(r"\b(20\d\d)\b", " ".join(" ".join(r) for r in rows[:head + 1]))
+    hint = int(max(set(years), key=years.count)) if years else None
+    return [h.strip() for h in rows[head]], rows[head + 1:], hint
 
 
 def guess_mapping(headers: list[str]) -> dict:
     """Which column holds each field, judged from the header words. {field: column index}."""
     mapping: dict = {}
     used: set = set()
-    for field, pattern in _HEADER_HINTS:
-        for i, h in enumerate(headers):
-            if i not in used and re.search(pattern, h.lower()):
-                mapping[field] = i
-                used.add(i)
+    for field, patterns in _HEADER_HINTS:
+        for pattern in patterns:
+            hit = next((i for i, h in enumerate(headers) if i not in used and h and re.search(pattern, h.lower())), None)
+            if hit is not None:
+                mapping[field] = hit
+                used.add(hit)
                 break
     return mapping
 
@@ -142,8 +163,9 @@ async def brain_mapping(brain, headers, rows) -> dict:
     sample = "\n".join(" | ".join(r) for r in rows[:4])
     prompt = (
         "An event sheet's columns need matching to these fields: event (the event's name), date "
-        "(when it happens), keywords (industries or keywords it fits), lead_days (days before it "
-        "to start outreach), angle (notes or an angle for the email). Event and date matter most; "
+        "(when it happens), starts (the date outreach should start), keywords (industries or keywords "
+        "it fits), lead_days (days before it to start outreach), angle (notes or an angle for the "
+        "email). Event and date matter most; "
         "leave a field out when no column holds it.\n" + UNTRUSTED_RULE + "\n"
         + fence("Columns: " + " | ".join(f"{i}: {h}" for i, h in enumerate(headers)) + "\n" + sample,
                 "event sheet")
@@ -161,16 +183,33 @@ async def brain_mapping(brain, headers, rows) -> dict:
 _MONTHS = "january february march april may june july august september october november december".split()
 
 
-def parse_date(raw: str, today: date | None = None) -> str:
+_MON = r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+
+
+def parse_date(raw: str, today: date | None = None, year: int | None = None) -> str:
     """An ISO date from what a sheet holds, or "" when it can't be read for sure.
-    A date without a year is its next occurrence."""
+    "Now" is today; a range is its first day; a month alone is its 1st. A date without a year
+    takes the sheet's year if it has one, else its next occurrence."""
     today = today or _now().date()
     s = (raw or "").strip()
     if not s:
         return ""
+    if re.match(r"(?i)^(now|asap|immediately|today)\b", s):
+        return today.isoformat()
+    s = re.sub(r"(?i)\b(approx\.?|approximately|around|c\.|tbc|tbd)\b", "", s)
+    s = re.sub(r"\([^)]*\)", "", s).strip()
+    whole_year = re.search(r"\b(20\d\d)\b", s)
+    s = re.split(r"(?i)\s+(?:to|through|until|thru)\s+|\s*[-–—]\s+|\s+[-–—]\s*", s)[0].strip()
+    s = re.sub(r"\.(?=\s|$)", "", s)
+    if whole_year and not re.search(r"\b20\d\d\b", s):
+        s = f"{s} {whole_year.group(1)}"
+    m = re.fullmatch(rf"(?i){_MON}\s*(20\d\d)?", s.strip())
+    if m:  # a month alone: its 1st
+        s = f"{m.group(1)[:3]} 1" + (f" {m.group(2)}" if m.group(2) else "")
     s = re.sub(r"(?i)\b(mon|tues?|wed(nes)?|thu(rs)?|fri|sat(ur)?|sun)(day)?\b,?", "", s)
     s = re.sub(r"(?<=\d)(st|nd|rd|th)\b", "", s).replace(",", " ")
     s = re.sub(r"\s+", " ", s).strip()
+    s = re.sub(r"(?i)\bsept\b", "Sep", s)
     for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%m/%d/%Y", "%m/%d/%y", "%d.%m.%Y", "%B %d %Y", "%b %d %Y",
                 "%d %B %Y", "%d %b %Y", "%Y-%m-%dT%H:%M:%S"):
         try:
@@ -182,6 +221,11 @@ def parse_date(raw: str, today: date | None = None) -> str:
             d = datetime.strptime(s + " 2000", fmt + " %Y").date()
         except ValueError:
             continue
+        if year:
+            try:
+                return d.replace(year=year).isoformat()
+            except ValueError:
+                pass
         for year in (today.year, today.year + 1):
             try:
                 cand = d.replace(year=year)
@@ -196,22 +240,25 @@ def _cell(row, idx) -> str:
     return row[idx].strip() if isinstance(idx, int) and 0 <= idx < len(row) else ""
 
 
-def rows_to_events(headers, rows, mapping) -> list[dict]:
+def rows_to_events(headers, rows, mapping, year: int | None = None) -> list[dict]:
     out = []
     for row in rows:
         name = _cell(row, mapping.get("event"))
         raw_date = _cell(row, mapping.get("date"))
+        raw_starts = _cell(row, mapping.get("starts"))
         if not name:
             continue
         lead = _cell(row, mapping.get("lead_days"))
         m = re.search(r"\d+", lead)
-        extra = {headers[i]: v.strip() for i, v in enumerate(row)
-                 if i < len(headers) and v.strip() and i not in mapping.values()}
-        ev = {"name": name[:200], "raw_date": raw_date[:80], "date": parse_date(raw_date),
+        if not raw_date and not raw_starts:
+            continue  # a note or a section heading, not an event
+        ev = {"name": name[:200], "raw_date": raw_date[:80], "date": parse_date(raw_date, year=year),
+              "raw_starts": raw_starts[:80], "starts": parse_date(raw_starts, year=year),
               "keywords": _cell(row, mapping.get("keywords"))[:300],
               "lead_days": int(m.group()) if m else None,
-              "angle": (_cell(row, mapping.get("angle")) + ("\n" if extra and _cell(row, mapping.get("angle")) else "")
-                        + "; ".join(f"{k}: {v}" for k, v in list(extra.items())[:6]))[:800]}
+              "angle": _cell(row, mapping.get("angle"))[:800]}
+        if re.match(r"(?i)^(now|asap|immediately|today)\b", raw_starts):
+            ev["starts"] = "now"  # stays "start now", not the day it was read
         ev["row_key"] = re.sub(r"\W+", " ", name.lower()).strip() + "|" + (ev["date"] or raw_date.lower())
         ev["row_hash"] = hashlib.sha1(json.dumps(ev, sort_keys=True).encode()).hexdigest()[:16]
         out.append(ev)
@@ -261,11 +308,13 @@ async def read_source(state, sid: str, brain=None) -> dict:
     src = rows[0]
     try:
         text = await fetch_sheet(src["url"]) if src["kind"] == "gsheet" else src["csv_text"]
-        headers, body = parse_csv(text)
+        headers, body, year = parse_csv(text)
         if not headers:
             raise ValueError("The sheet has no rows.")
         mapping = json.loads(src["mapping_json"] or "{}")
         by = src["mapping_by"]
+        if by == "you" and json.loads(src["headers_json"] or "[]") != headers:
+            by = ""  # the columns moved since you chose them: match them again
         if by != "you" or not mapping:
             mapping, by = guess_mapping(headers), "header words"
             if ("event" not in mapping or "date" not in mapping) and brain is not None:
@@ -274,7 +323,7 @@ async def read_source(state, sid: str, brain=None) -> dict:
                     mapping, by = found, "agent"
         error = "" if ("event" in mapping and "date" in mapping) else \
             "Couldn't tell which columns hold the event and its date. Choose them below."
-        events = rows_to_events(headers, body, mapping) if not error else []
+        events = rows_to_events(headers, body, mapping, year) if not error else []
         await _store_events(state, sid, events)
         await _exec(state, "UPDATE event_sources SET headers_json=?, mapping_json=?, mapping_by=?, last_read=?, "
                     "rows=?, error=? WHERE id=?",
@@ -294,13 +343,14 @@ async def _store_events(state, sid, events) -> None:
         for e in events:
             await db.execute(
                 "INSERT INTO event_items (id, source_id, row_key, present, name, raw_date, date, keywords, lead_days, "
-                "angle, row_hash, updated_at) VALUES (?,?,?,1,?,?,?,?,?,?,?,?) "
+                "angle, row_hash, updated_at, raw_starts, starts) VALUES (?,?,?,1,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(source_id, row_key) DO UPDATE SET present=1, name=excluded.name, raw_date=excluded.raw_date, "
                 "date=CASE WHEN excluded.date != '' THEN excluded.date ELSE event_items.date END, "
                 "keywords=excluded.keywords, lead_days=excluded.lead_days, angle=excluded.angle, "
-                "row_hash=excluded.row_hash, updated_at=excluded.updated_at",
+                "row_hash=excluded.row_hash, updated_at=excluded.updated_at, raw_starts=excluded.raw_starts, "
+                "starts=excluded.starts",
                 (_id(), sid, e["row_key"], e["name"], e["raw_date"], e["date"], e["keywords"], e["lead_days"],
-                 e["angle"], e["row_hash"], _now().isoformat()))
+                 e["angle"], e["row_hash"], _now().isoformat(), e["raw_starts"], e["starts"]))
         await db.commit()
     logger.info(f"Event campaigns: {len(keys)} event(s) from source {sid}")
 
@@ -335,13 +385,21 @@ def resolved(ev: dict) -> dict:
     ai = _ai(ev)
     kw = ev.get("keywords") or (ai.get("keywords", "") if _opt("events_agent_targeting") else "")
     lead = ev.get("lead_days")
+    when = ev.get("date") or ai.get("date", "")
+    starts = ev.get("starts") or ""
+    if starts:
+        try:
+            first = _now().date() if starts == "now" else date.fromisoformat(starts)
+            lead = max(0, (date.fromisoformat(when) - first).days) if when else 0
+        except ValueError:
+            pass
     if lead is None:
         default = int(_opt("events_default_lead_days") or 0)
         lead = default if default > 0 else ai.get("lead_days")
-    return {"date": ev.get("date") or ai.get("date", ""), "keywords": kw or "",
+    return {"date": when, "keywords": kw or "",
             "lead_days": int(lead) if isinstance(lead, (int, float)) else None,
             "angle": ev.get("angle") or ai.get("angle", ""), "reach": int(ai.get("reach") or 50),
-            "lead_by": "sheet" if ev.get("lead_days") is not None else
+            "starts": starts, "lead_by": "sheet" if (ev.get("lead_days") is not None or starts) else
                        ("setting" if int(_opt("events_default_lead_days") or 0) > 0 else "agent"),
             "keywords_by": "sheet" if ev.get("keywords") else "agent"}
 
@@ -390,7 +448,16 @@ async def enrich(brain, state, config=None, limit: int = 5) -> int:
 # --- who fits ----------------------------------------------------------------------------
 
 def _keywords(text: str) -> list[str]:
-    return [k.strip().lower() for k in re.split(r"[,;/\n]+", text or "") if len(k.strip()) >= 3][:12]
+    """"Pasta (incl. gluten-free); beer and NA beer" -> pasta, beer, na beer."""
+    text = re.sub(r"\([^)]*\)", "", (text or "").lower())
+    out = []
+    for k in re.split(r"[,;/\n&]+|\s+and\s+|\s+or\s+", text):
+        k = re.sub(r"^(the|a|an|other|premium|local)\s+", "", k.strip(" .")).strip()
+        if k.endswith("s") and not k.endswith("ss") and len(k) > 3:
+            k = k[:-1]  # "sauces" also finds "sauce"; the match allows a plural back
+        if len(k) >= 3 and k not in out:
+            out.append(k)
+    return out[:20]
 
 
 def _score(blob: str, kws: list[str]) -> int:
@@ -408,7 +475,7 @@ async def active_events(state, today: date | None = None) -> list[dict]:
             continue
         if when < today or r["lead_days"] is None or not r["keywords"]:
             continue
-        if today >= when - timedelta(days=r["lead_days"]):
+        if r["starts"] == "now" or today >= when - timedelta(days=r["lead_days"]):
             out.append({**ev, **{"use": r}})
     return out
 
@@ -593,7 +660,8 @@ async def overview(state) -> dict:
         u = resolved(ev)
         try:
             when = date.fromisoformat(u["date"])
-            starts = (when - timedelta(days=u["lead_days"])).isoformat() if u["lead_days"] is not None else ""
+            starts = ("now" if u["starts"] == "now" else
+                      (when - timedelta(days=u["lead_days"])).isoformat() if u["lead_days"] is not None else "")
             stage = "past" if when < today else ("live" if ev["id"] in live else "upcoming")
         except (TypeError, ValueError):
             starts, stage = "", "no date"
