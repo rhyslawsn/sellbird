@@ -103,7 +103,7 @@ OPTIONS: dict[str, dict] = {
         "help": "Only write to a company once there is a picture of their product on your page.",
     },
     "research_min_views": {
-        "type": "int", "default": 200, "min": 0, "max": 100000, "env": "SELLBIRD_RESEARCH_MIN_VIEWS",
+        "type": "int", "default": 100, "min": 0, "max": 100000, "env": "SELLBIRD_RESEARCH_MIN_VIEWS",
         "label": "Least visits a page needs (last 28 days)",
         "help": "Quieter pages are never offered to a brand. 0 allows any page.",
     },

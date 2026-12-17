@@ -364,7 +364,7 @@ def test_client_views_come_from_the_site(home):
 
 
 @pytest.mark.parametrize("views,fail,status,why", [
-    (30, "", "skip", "under 200 visits"), (900, "render_placement_mockup", "retry", "down")])
+    (30, "", "skip", "gets 30 visits a month"), (900, "render_placement_mockup", "retry", "down")])
 def test_quiet_pages_and_missing_mockups_mean_no_email(home, monkeypatch, views, fail, status, why):
     class Quiet(Site):
         async def call(self, tool, args, timeout=60.0):
@@ -678,3 +678,42 @@ def test_the_engine_sees_the_provider_saved_in_the_dashboard(home, monkeypatch):
     monkeypatch.setattr(main, "load_config", stop)
     asyncio.run(main.heartbeat())
     assert seen == ["resend"]
+
+
+PLAIN = "<html><title>Wines</title><body>Squarespace <p>" + "Come and see our shop by the lake any day. " * 12 + '</p><a href="/shop-wines">Shop</a></body></html>'
+
+
+def read_site(serve):
+    r = br.Reader("examplewinery.com", "Example")
+    r._transport = httpx.MockTransport(serve)
+    return asyncio.run(br.Reader.read(r))
+
+
+def test_reads_shops_drawn_by_script(monkeypatch):
+    def squarespace(req):
+        if req.url.params.get("format") == "json":
+            return httpx.Response(200, json={"items": [
+                {"title": "JCR Chardonnay", "excerpt": "<p>Crisp &amp; nutty, from our oldest vines</p>", "variants": [{}], "items": [{"assetUrl": "https://images.example.com/jcr.png"}]},
+                {"title": "Harvest party", "body": "A blog post"}]})
+        return httpx.Response(200, html=PLAIN) if req.url.path in ("/", "/shop-wines") else httpx.Response(404)
+    r = read_site(squarespace)
+    shop = next(s for s in r.sources if s["title"] == "Their shop")
+    assert "JCR Chardonnay: Crisp & nutty" in shop["text"] and "Harvest" not in shop["text"]
+    assert [(i["label"], i["url"]) for i in r.images] == [("JCR Chardonnay", "https://images.example.com/jcr.png")]
+
+    def wordpress(req):
+        if req.url.path == "/wp-json/wc/store/v1/products":
+            return httpx.Response(200, json=[{"name": "Dry Cider &#8211; 473 mL", "short_description": "", "description": "<p>Made with heirloom apples from the hill</p>",
+                                              "images": [{"src": "https://examplewinery.com/c.jpg"}]}])
+        return httpx.Response(200, html=PLAIN) if req.url.path in ("/", "/shop-wines") else httpx.Response(404)
+    r = read_site(wordpress)
+    assert any("heirloom apples" in s["text"] and s["own"] for s in r.sources) and r.images[0]["url"].endswith("c.jpg")
+
+    opened = []
+
+    async def render(self, url):
+        opened.append(url)
+        return PLAIN.replace("</body>", '<a href="/product/late-harvest">x</a><img src="/lh.png" alt="Late Harvest Riesling">Late Harvest Riesling</body>')
+    monkeypatch.setattr(br.Reader, "_render", render)
+    r = read_site(lambda q: httpx.Response(200, html=PLAIN.replace("Squarespace", "")) if q.url.path in ("/", "/shop-wines") else httpx.Response(404))
+    assert len(opened) == 1 and any("Late Harvest" in s["text"] for s in r.sources) and r.images

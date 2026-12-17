@@ -43,7 +43,7 @@ PER_CYCLE = 4
 FIRST_MAX_WORDS = 145
 FOLLOW_MAX_WORDS = 55
 CARD_MAX = 90
-VERSION = 2  # raise it when research or the emails change shape: older unsent work is redone
+VERSION = 3  # raise it when research or the emails change shape: older unsent work is redone
 MIN_CLIENT_VIEWS = 1000
 RECENT_DAYS = 180
 NEWS_MAX_AGE_DAYS = 365
@@ -344,6 +344,9 @@ def _https(url: str, base: str = "") -> str:
 _PRODUCT_LINK = re.compile(r"/(products?|p|wines?|bottles?|ciders?|spirits?)/[^/]*[a-z][^/]{3,}/?$", re.I)
 
 
+_SHOP_WORDS = r"shop|store|product|wines|ciders|spirits|bottles|collection|portfolio"
+
+
 class Reader:
     """Their site and two searches, as numbered sources and pictures."""
 
@@ -400,6 +403,43 @@ class Reader:
                     self.picture(image.get("src", ""), p.get("title", ""))
             self.add(base + path.split("?")[0].replace("/products.json", "") , title, " || ".join(lines))
 
+    async def _woo(self, client, base):
+        """A WordPress shop's public product list."""
+        r = await self._get(client, base + "/wp-json/wc/store/v1/products?per_page=40&orderby=popularity")
+        try:
+            products = r.json() if r is not None else None
+        except Exception:
+            products = None
+        self._products(base + "/shop", [
+            (p.get("name"), p.get("short_description") or p.get("description"), ((p.get("images") or [{}])[0] or {}).get("src"))
+            for p in products if isinstance(p, dict)] if isinstance(products, list) else [])
+
+    async def _squarespace(self, client, url):
+        """A Squarespace shop page's own data: its products are drawn by script, so the page itself is empty."""
+        r = await self._get(client, url + ("&" if "?" in url else "?") + "format=json")
+        try:
+            items = r.json().get("items") if r is not None else None
+        except Exception:
+            items = None
+        return self._products(url, [
+            (p.get("title"), p.get("excerpt") or p.get("body"), ((p.get("items") or [{}])[0] or {}).get("assetUrl") or p.get("assetUrl"))
+            for p in (items if isinstance(items, list) else [])
+            if isinstance(p, dict) and (p.get("variants") or p.get("structuredContent"))])  # blog posts have neither
+
+    def _products(self, url, rows) -> int:
+        """Add a shop's products, as (name, description, photo), as one source. Returns how many."""
+        from html import unescape
+        lines = []
+        for name, text, photo in rows[:40]:
+            name = _clean(unescape(re.sub(r"<[^>]+>", " ", str(name or ""))))
+            if not name:
+                continue
+            lines.append(f"{name}: {_clean(unescape(re.sub(r'<[^>]+>', ' ', str(text or ''))))[:260]}")
+            self.picture(str(photo or ""), name, url)
+        if lines:
+            self.add(url, "Their shop", " || ".join(lines))
+        return len(lines)
+
     def _page(self, html, url):
         from bs4 import BeautifulSoup
         soup = BeautifulSoup(html, "html.parser")
@@ -450,11 +490,23 @@ class Reader:
                         picked.append(url)
                         break
             deeper = self._product_links(html, base) if html else []
+            if not any(s["title"].startswith("Their ") for s in self.sources):
+                await self._woo(client, root)
+            opened = False
             for url in picked:
                 r = await self._get(client, url)
                 if r is not None and "html" in r.headers.get("content-type", "html"):
-                    deeper += self._product_links(r.text, str(r.url))
-                    self._page(r.text, str(r.url))
+                    text, found = r.text, self._product_links(r.text, str(r.url))
+                    if not found and re.search(_SHOP_WORDS, urlparse(str(r.url)).path.lower()):
+                        # A shop that names no products is drawn by script. Ask for its data, else open it in a browser, once.
+                        if "squarespace" in text.lower() and await self._squarespace(client, str(r.url)):
+                            pass
+                        elif not opened and not any(s["title"].startswith("Their ") for s in self.sources):
+                            opened = True
+                            text = await self._render(str(r.url)) or text
+                            found = self._product_links(text, str(r.url))
+                    deeper += found
+                    self._page(text, str(r.url))
             # Many sites only name their products one click further in.
             for url in [u for u in dict.fromkeys(deeper) if u.rstrip("/") not in seen][:5]:
                 r = await self._get(client, url)
@@ -477,7 +529,8 @@ class Reader:
             from sellbird.collectors import render
             return await render.render_html(url, scrolls=2, timeout=60) if render.enabled() else ""
         except Exception as e:
-            logger.info("Brand research: no browser read of %s (%s)", self.domain, type(e).__name__)
+            logger.info("Brand research: no browser read of %s (%s: %s)", self.domain, type(e).__name__,
+                        next(iter(str(e).splitlines()), "")[:160])
             return ""
 
     async def _search(self, client):
@@ -690,7 +743,8 @@ async def research(brain, state, company, env, site, clients, features=(), reade
     least = int(_opt("research_min_views") or 0)
     matches = [m for m in pages if (m.get("views") or 0) >= least][:20]
     if not matches:
-        return "skip", f"The pages that suit their product get under {least} visits a month.", dossier, ""
+        dossier["best_views"] = best = pages[0].get("views") or 0
+        return "skip", f"The busiest page that suits their product gets {best} visits a month, under your minimum of {least}.", dossier, ""
     choice = await _ask_page(brain, company, facts, matches, clients, features)
     if choice is None:
         return "retry", "The agent gave no answer.", dossier, ""
@@ -1228,8 +1282,11 @@ async def redo_outdated(state) -> int:
     it skipped under a rule that is now off."""
     n = 0
     for r in await _rows(state, "SELECT company_id, status, reason, dossier_json FROM brand_research WHERE status IN ('ready','skip')"):
-        old = r["status"] == "ready" and json.loads(r["dossier_json"] or "{}").get("v") != VERSION
-        freed = r["status"] == "skip" and r["reason"].startswith("No timely reason") and not _opt("research_require_hook")
+        d = json.loads(r["dossier_json"] or "{}")
+        old = d.get("v") != VERSION and (r["status"] == "ready" or "product" in d)
+        freed = r["status"] == "skip" and (
+            (r["reason"].startswith("No timely reason") and not _opt("research_require_hook"))
+            or (r["reason"].startswith("The busiest page") and (d.get("best_views") or 0) >= int(_opt("research_min_views") or 0)))
         if old or freed:
             n += await retry(state, r["company_id"])
     return n

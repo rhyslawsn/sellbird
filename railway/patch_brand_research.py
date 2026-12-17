@@ -266,8 +266,8 @@ sub("sellbird/mcp_server.py", "    @server.tool()\n    async def event_campaigns
 # --- dashboard UI ------------------------------------------------------------------------
 sub("sellbird/web/index.html", '  <div class="card" id="event-campaigns-card">\n', '''  <div class="card" id="brand-research-card">
     <h3>Brand research</h3>
-    <p class="desc">Before writing to a company, Sellbird finds its best product, a page of yours it suits and a
-      reason to write now. If any of that is missing, it doesn't email them.</p>
+    <p class="desc">Before writing to a company, Sellbird finds its best product, a busy page of yours it
+      suits, and makes a mockup of it there. If any of that is missing, it doesn't email them.</p>
     <div id="br-body">Loading...</div>
   </div>
   <div class="card" id="event-campaigns-card">
