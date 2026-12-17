@@ -311,7 +311,8 @@ function brDraft(it) {
   if (pic) setTimeout(brPictures, 0);
   return pic + '<details class="br-details"><summary>What this is based on</summary>' + brFacts(r) + '</details>';
 }
-const _brPics = {};
+// var, not let: the page can open on Campaigns before this line has run.
+var _brPics = {};
 async function brPictures() {
   for (const img of document.querySelectorAll('img[data-brpic]:not([src])')) {
     const id = img.dataset.brpic;
@@ -338,7 +339,7 @@ async function brPicture(prospect, box) {
   if (!r || !r.success) box.checked = !box.checked;
   showToast((r && r.message) || 'That did not work.', r && r.success ? 'success' : 'error');
 }
-let _brDirty = false;
+var _brDirty = false;
 async function loadBrandResearch(how) {
   const box = document.getElementById('br-body');
   if (!box) return;

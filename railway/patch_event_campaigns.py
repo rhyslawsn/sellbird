@@ -206,7 +206,7 @@ js.write_text(js.read_text(encoding="utf-8") + r'''
 async function evPost(path, body) {
   return api(path, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body || {})});
 }
-let _evDirty = false;
+var _evDirty = false;  // var: the page can open on Campaigns before this line has run
 // A column number as the sheet shows it: 0 -> A, 25 -> Z, 26 -> AA.
 function evCol(i) {
   let s = '';
