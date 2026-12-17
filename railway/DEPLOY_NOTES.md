@@ -65,3 +65,7 @@ Tests: copy railway/tests/test_brand_research.py into a patched tree's tests/ an
 ## Data sources (patch_data_sources.py)
 Set up -> Data sources: your site (MCP), past clients, event calendars, directory pages, and product knowledge once there is some. Moved from Campaigns, Find businesses and Your company; same routes, same saved data. Set up shows each one's status. New source cards go here, with a row in `DS_ROWS`.
 Scripts appended to app.js run after the first page has opened, so their top-level state must be `var`, not `let`.
+
+## Claude errors and stricter research (patch_claude_errors.py, brand_research.py, patch_fitgate.py)
+A failed Claude call logs the CLI's own reason (it prints it on stdout). A usage limit pauses calls for 15 minutes and shows on the dashboard. While the fit check can't run nobody is added, and shared mailbox domains are never companies.
+Research: the product must come from the brand's own site (read one click deeper, to product pages and their share photo); news needs its year in the source and must be about that brand or product; a rise counts only from 500 impressions in four weeks. Drafts may not quote anyone, say news "just" happened, or say copycat. "Research again" also works on a company with a waiting draft, which it rejects.

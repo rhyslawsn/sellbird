@@ -44,6 +44,7 @@ FIRST_MAX_WORDS = 110
 FOLLOW_MAX_WORDS = 55
 CARD_MAX = 90
 NEWS_MAX_AGE_DAYS = 365
+MIN_IMPRESSIONS = 500  # below this a rise of 200% is a handful of people
 _UA = "Mozilla/5.0 (compatible; Sellbird/1.0; +https://github.com/rhyslawsn/sellbird)"
 _PAGE_HINTS = (
     r"best[-_ ]?sell", r"pairing|recipe", r"award|accolade|press|news", r"/(our[-_])?(wines?|spirits|ciders?|beers?|products?|sauces?)\b",
@@ -312,6 +313,9 @@ def _https(url: str, base: str = "") -> str:
     return url if url.startswith("https://") and len(url) < 1900 else ""
 
 
+_PRODUCT_LINK = re.compile(r"/(products?|p|wines?|bottles?|ciders?|spirits?)/[^/]*[a-z][^/]{3,}/?$", re.I)
+
+
 class Reader:
     """Their site and two searches, as numbered sources and pictures."""
 
@@ -320,16 +324,20 @@ class Reader:
         self.sources: list[dict] = []
         self.images: list[dict] = []
 
-    def add(self, url, title, text):
+    def add(self, url, title, text, own=True):
         text = _clean(text)[:4000]
         if len(text) >= 40:
-            self.sources.append({"n": len(self.sources) + 1, "url": url, "title": _clean(title)[:150], "text": text})
+            self.sources.append({"n": len(self.sources) + 1, "url": url, "title": _clean(title)[:150], "text": text, "own": own})
 
     def picture(self, url, label, base=""):
         url = _https(url, base)
         if not url or re.search(r"\.svg(\?|$)|logo|icon|sprite|badge", url, re.I):
             return
-        if len(self.images) < 60 and not any(i["url"] == url for i in self.images):
+        if re.search(r"cdn\.shopify\.com/|/cdn/shop/", url):
+            # Their originals can be many megabytes, too slow to load in a mockup.
+            url = re.sub(r"([?&])width=\d+", r"\1", url).rstrip("?&")
+            url += ("&" if "?" in url else "?") + "width=1000"
+        if len(self.images) < 90 and not any(i["url"] == url for i in self.images):
             self.images.append({"n": len(self.images) + 1, "url": url, "label": _clean(label)[:120]})
 
     async def _get(self, client, url):
@@ -367,6 +375,10 @@ class Reader:
     def _page(self, html, url):
         from bs4 import BeautifulSoup
         soup = BeautifulSoup(html, "html.parser")
+        # A product page's share picture is its product photo.
+        share = {m.get("property"): m.get("content") or "" for m in soup.find_all("meta", property=True)}
+        if share.get("og:title") and _PRODUCT_LINK.search(urlparse(url).path):
+            self.picture(share.get("og:image:secure_url") or share.get("og:image", ""), share["og:title"], url)
         for tag in soup(["script", "style", "noscript", "svg"]):
             tag.decompose()
         for img in soup.find_all("img")[:60]:
@@ -409,12 +421,28 @@ class Reader:
                         seen.add(url.rstrip("/"))
                         picked.append(url)
                         break
+            deeper = self._product_links(html, base) if html else []
             for url in picked:
+                r = await self._get(client, url)
+                if r is not None and "html" in r.headers.get("content-type", "html"):
+                    deeper += self._product_links(r.text, str(r.url))
+                    self._page(r.text, str(r.url))
+            # Many sites only name their products one click further in.
+            for url in [u for u in dict.fromkeys(deeper) if u.rstrip("/") not in seen][:5]:
                 r = await self._get(client, url)
                 if r is not None and "html" in r.headers.get("content-type", "html"):
                     self._page(r.text, str(r.url))
             await self._search(client)
         return self
+
+    def _product_links(self, html, base):
+        from bs4 import BeautifulSoup
+        host, out = (urlparse(base).hostname or "").removeprefix("www."), []
+        for a in BeautifulSoup(html, "html.parser").find_all("a", href=True):
+            url = urljoin(base, a["href"]).split("#")[0].split("?")[0]
+            if (urlparse(url).hostname or "").removeprefix("www.") == host and _PRODUCT_LINK.search(urlparse(url).path):
+                out.append(url)
+        return out
 
     async def _render(self, url):
         try:
@@ -438,12 +466,13 @@ class Reader:
             for hit in found[:6]:
                 text = " ".join(str(hit.get(k) or "") for k in ("title", "date", "snippet"))
                 if self.name.split()[0].lower() in text.lower():
-                    self.add(str(hit.get("link") or ""), "Search result: " + str(hit.get("title") or ""), text)
+                    self.add(str(hit.get("link") or ""), "Search result: " + str(hit.get("title") or ""), text,
+                             own=(urlparse(str(hit.get("link") or "")).hostname or "").removeprefix("www.").endswith(self.domain))
 
     def prompt_text(self) -> str:
         budget, out = 26_000, []
         for s in self.sources:
-            block = f"[source {s['n']}] {s['title']} ({s['url']})\n{s['text']}"
+            block = f"[source {s['n']}, {'their own site' if s.get('own', True) else 'someone else'}] {s['title']} ({s['url']})\n{s['text']}"
             if budget - len(block) < 0:
                 break
             budget -= len(block)
@@ -460,12 +489,14 @@ Company: {company.name or company.domain}. Today is {_now().date().isoformat()}.
 From the sources below, work out:
 - product: the ONE product they would most want featured. New clients like to start with what already
   sells, so prefer, in order: one they call a best seller, one with a recent award, the one their
-  homepage leads with. Use its exact name from a source. Never a gift card, membership, tour or bundle.
+  homepage leads with. It must come from a source marked "their own site", with its exact name from
+  there. Leave out the vintage unless it is the one they sell now. Never a gift card, membership, tour or bundle.
 - bestseller: true only when a source says in words that this product is a best seller or most popular.
 - uses: what the brand or a reviewer says this product goes with or is used in.
 - terms: 2 to 5 short search phrases for dishes or main ingredients it suits, the most specific first
   (for a pinot noir: "roast chicken", "mushroom risotto", "mushroom"). Base them on "uses" when there is one.
-- news: one recent, concrete thing (an award, a launch, a new stockist) with its date if given. Nothing
+- news: one recent, concrete thing about this brand or this product (an award, a launch, a new stockist).
+  Not about another product or a brand they also sell. The date must be written in the source; nothing
   older than a year. null if there is none.
 - picture: the number of the picture that shows this product, or null.
 
@@ -492,9 +523,12 @@ def check_claims(result: dict, reader) -> dict:
         source = by_n.get(raw.get("source"))
         if source is None or not quoted(str(raw.get("quote") or ""), source["text"] + " " + source["title"]):
             return None
-        return {text_key: _clean(str(raw[text_key]))[:240], "quote": _clean(str(raw["quote"]))[:240], "url": source["url"]}
+        return {text_key: _clean(str(raw[text_key]))[:240], "quote": _clean(str(raw["quote"]))[:240], "url": source["url"],
+                "own": bool(source.get("own", True)), "_text": source["title"] + " " + source["text"] + " " + source["url"]}
 
     product = claim(result.get("product"), "name")
+    if product and not product["own"]:
+        product = None  # a shop or critic naming a wine doesn't make it one they want featured
     if product and _norm(product["name"]) not in _norm(" ".join(s["title"] + " " + s["text"] for s in reader.sources)):
         product = None
     news = claim(result.get("news"), "text")
@@ -503,14 +537,19 @@ def check_claims(result: dict, reader) -> dict:
         m = re.match(r"(20\d\d)(?:-(\d\d))?", news["date"])
         if not m or _now() - datetime(int(m.group(1)), min(12, max(1, int(m.group(2) or 12))), 1) > timedelta(days=NEWS_MAX_AGE_DAYS + 31):
             news = None  # undated or old news is no reason to write today
+        elif m.group(1) not in news["_text"]:
+            news = None  # a date the source doesn't give
     picture = next((i["url"] for i in reader.images if i["n"] == result.get("picture")), "")
     if product and not picture:
-        words = [w for w in _norm(product["name"]).split() if len(w) > 3]
-        picture = next((i["url"] for i in reader.images if words and all(w in _norm(i["label"]) for w in words)), "")
+        picture = next((i["url"] for i in reader.images if _has(product["name"], i["label"])), "")
     terms = [_clean(str(t))[:80] for t in (result.get("terms") or []) if len(_clean(str(t))) >= 2][:5]
     best = bool(result.get("bestseller")) and bool(
         re.search(r"best[ -]?sell|most popular|fan favou?rite", " ".join(s["title"] + " " + s["text"] for s in reader.sources), re.I))
-    return {"product": product, "bestseller": best, "uses": claim(result.get("uses"), "text"), "news": news,
+    uses = claim(result.get("uses"), "text")
+    for kept in (product, uses, news):
+        if kept:
+            kept.pop("_text")
+    return {"product": product, "bestseller": best, "uses": uses, "news": news,
             "picture": picture, "terms": terms}
 
 
@@ -533,8 +572,8 @@ Past clients:
 {fence(known or "(none)", "past clients")}
 {UNTRUSTED_RULE}
 
-- page: the number of the page where a cook would truly want this product. Judge the dish, not the
-  views; use views only between equally good fits. null if none is a natural fit.
+- page: the number of the page where a cook would truly want this product. The dish has to be a natural
+  fit. Among the ones that are, take the one with the most views. null if none is a natural fit.
 - why: one short plain reason about the food itself. No claims about the product that aren't above.
 - card: the line shown beside the product on the page, {CARD_MAX} characters at most, plain words, no
   exclamation mark.
@@ -565,9 +604,9 @@ async def research(brain, state, company, env, site, clients, event=None, reader
     if not facts["terms"]:
         return "skip", "Nothing says what their product goes with.", dossier, ""
 
-    data, _ = await site.call("match_recipes", {"terms": facts["terms"], "limit": 12})
+    data, _ = await site.call("match_recipes", {"terms": facts["terms"], "limit": 20})
     # A page another brand already sponsors can't be offered, and a mockup needs a photo.
-    matches = [m for m in data.get("recipes") or [] if m.get("imageUrl") and not m.get("currentPairingSponsors")][:8]
+    matches = [m for m in data.get("recipes") or [] if m.get("imageUrl") and not m.get("currentPairingSponsors")][:15]
     if not matches:
         return "skip", "None of our pages suit their product.", dossier, ""
     choice = await _ask_page(brain, company, facts, matches, clients)
@@ -587,8 +626,11 @@ async def research(brain, state, company, env, site, clients, event=None, reader
     demand, _ = await site.call("get_recipe_demand", {"recipes": [page["recipe"]]})
     row = next(iter(demand.get("recipes") or []), {})
     trend = ((row.get("search") or {}).get("trend")) or {}
-    dossier["trend"] = {"percent": trend.get("changePercent"), "usable": bool(trend.get("usable")),
-                        "reason": trend.get("reason", "")}
+    shown = ((row.get("search") or {}).get("current") or {}).get("impressions") or 0
+    enough = shown >= MIN_IMPRESSIONS
+    dossier["trend"] = {"percent": trend.get("changePercent"), "usable": bool(trend.get("usable")) and enough,
+                        "reason": trend.get("reason", "") if enough or not trend.get("usable")
+                        else f"Too small to mention: shown {shown} times in four weeks."}
     if event:
         use = event.get("use") or {}
         dossier["event"] = {"name": event.get("name", ""), "date": use.get("date", ""), "angle": use.get("angle", "")}
@@ -733,12 +775,17 @@ def picture_mode(prospect_id: str, has_picture: bool, provider: str) -> str:
     return "shown" if provider == "resend" and bucket < share else "offered"
 
 
+def _dish(title: str) -> str:
+    return _clean(re.sub(r"\(?\bcopycat\b( recipe)?\)?", "", title or "", flags=re.I))
+
+
 def _facts_text(d: dict, mode: str) -> str:
     page, lines = d["page"], []
     lines.append(f"- Their product: {d['product']['name']}" + (" (their site calls it a best seller)" if d.get("bestseller") else ""))
     if d.get("uses"):
-        lines.append(f"- What it goes with, from {urlparse(d['uses']['url']).hostname}: {d['uses']['text']} (they wrote: \"{d['uses']['quote']}\")")
-    lines.append(f"- Our recipe: {page['title']} (inspired by {page.get('restaurant')})")
+        who = "their own site says" if d["uses"].get("own") else f"a review or listing at {urlparse(d['uses']['url']).hostname} says, not the brand"
+        lines.append(f"- What it goes with ({who}): {d['uses']['text']}")
+    lines.append(f"- Our recipe: {_dish(page['title'])} (inspired by {page.get('restaurant')})")
     if d.get("why"):
         lines.append(f"- Why they fit: {d['why']}")
     if d.get("news"):
@@ -799,10 +846,16 @@ def draft_problems(emails: list[dict], d: dict, facts: str, mode: str, names=())
         if client and any(client.lower() in part.lower() and _RESULT_RE.search(part) and re.search(r"\d", part)
                           for part in re.split(r"(?<=[.?])\s|\n", body)):
             found.append("puts a result next to a client's name; say only what we did for them")
+        if re.search(r"[\"\u201c\u201d]|\b(in your( own)? words|your (own )?(tasting )?notes)\b", body, re.I):
+            found.append("quotes someone; say the idea plainly instead")
+        if re.search(r"\bjust (named|won|launched|released|took|picked|earned|announced)\b", text, re.I):
+            found.append("says news just happened; give the month or leave out the timing")
+        if re.search(r"\bcopycat\b", text, re.I):
+            found.append("says copycat")
         if i == 1:
             if not _has(d["product"]["name"], body):
                 found.append("doesn't name their product")
-            if not _has(d["page"]["title"], body):
+            if not _has(_dish(d["page"]["title"]), body):
                 found.append("doesn't name our recipe")
             if _SELF_OPENING_RE.match(_first_line(body)):
                 found.append('opens with us ("I", "we" or "our"); open with them')
@@ -863,7 +916,7 @@ Write {length} email{"s" if length > 1 else ""}.
 - Email 1, 55 to 95 words, short paragraphs:
   1. "{greeting}"
   2. Their product and our recipe, and why they belong together. Start with them or their product, never
-     with "I", "we" or "our". Use their own words about what it goes with if the facts have them.
+     with "I", "we" or "our". If the facts say what it goes with, use the idea in your own plain words.
   3. Why now, if the facts give a reason: their news, the interest, or our upcoming feature. Pick the
      strongest one only.
   4. Who you are in a few words ({first} from {config.persona.company}), and the past client by name if there is one. Say only what we did for
@@ -871,6 +924,8 @@ Write {length} email{"s" if length > 1 else ""}.
   5. {ask}{later}
 - Email 1's subject: 3 to 7 plain words naming their product or the dish, like something a friend would
   type. Lowercase except names.
+- Never quote anyone, and never say "in your words" or "your notes". Never say news "just" happened; say
+  the month or the award instead. Don't call our recipe a copycat.
 - One question per email. No dashes between words, no exclamation marks, no links, no lists, no flattery,
   no "free", no "congratulations", no numbers that aren't in the facts.
 - If you use the interest figure, say Google is showing the recipe more. It is not a count of searches.
@@ -997,9 +1052,16 @@ async def set_picture(state, prospect_id: str, on: bool) -> bool:
 
 
 async def retry(state, company_id: str) -> int:
-    """Research a skipped company again, and take its people back."""
-    if not await _rows(state, "SELECT 1 FROM brand_research WHERE company_id=? AND status='skip'", (company_id,)):
+    """Research a company again. Its waiting drafts are rejected; one you approved or sent stays."""
+    if not await _rows(state, "SELECT 1 FROM brand_research WHERE company_id=? AND status IN ('skip','ready')", (company_id,)):
         return 0
+    if await _rows(state, """SELECT 1 FROM outbox o JOIN prospects p ON p.id=o.prospect_id WHERE p.company_id=?
+            AND o.status IN ('approved','sending','sent')""", (company_id,)):
+        return 0
+    for d in await _rows(state, "SELECT prospect_id FROM brand_drafts WHERE company_id=?", (company_id,)):
+        await _leave_old_campaigns(state, d["prospect_id"])
+        await _exec(state, "UPDATE prospects SET status='new' WHERE id=? AND status='queued'", (d["prospect_id"],))
+    await _exec(state, "DELETE FROM brand_drafts WHERE company_id=?", (company_id,))
     await _exec(state, "UPDATE prospects SET status='new' WHERE company_id=? AND status='no_tip'", (company_id,))
     return await _exec(state, "UPDATE brand_research SET status='new', tries=0, reason='' WHERE company_id=?", (company_id,))
 

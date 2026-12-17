@@ -158,7 +158,8 @@ FIT = '''    FIT_CACHE_KEY = "fit_checked"
         else:
             verdict = await self._fit_ask(domain, name, description, homepage_html)
             if verdict is None:
-                return True, "fit check unavailable; will check again"
+                # Nobody is looked up until the check can run. Not remembered, so it's asked again.
+                return False, "the fit check couldn't run; it will be checked again"
             ok, why = verdict
         await self._fit_remember(cache, domain, name, ok, why)
         return ok, why

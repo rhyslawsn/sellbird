@@ -210,7 +210,7 @@ async def brand_research_action(request: Request):
             return {"success": True, "message": "Dismissed."}
         if action == "retry":
             n = await brand_research.retry(state, str(body.get("company_id", "")))
-            return {"success": bool(n), "message": "Back in line for research." if n else "Only a skipped company can be researched again."}
+            return {"success": bool(n), "message": "Back in line for research." if n else "An email to this company was already approved or sent."}
         if action == "redo_drafts":
             n = await brand_research.redo_drafts(state)
             return {"success": True, "message": f"Rejected {n} old draft(s). Their companies are in line for research."}
@@ -386,7 +386,8 @@ async function loadBrandResearch(how) {
     '<span class="tag' + (c.status === 'ready' ? ' t-ok' : '') + '">' + escHtml(label[c.status] || c.status) + '</span> <span class="hint">' +
     escHtml(c.status === 'ready' && c.product && c.page ? c.product.name + ' on ' + c.page.title : (c.reason || '')) + '</span></summary>' +
     (c.product ? brFacts(c) : '') + (c.has_picture ? '<div class="br-pic"><img data-brpic="' + escHtml(c.id) + '" alt="Mockup"></div>' : '') +
-    (c.status === 'skip' ? '<button class="btn btn-ghost btn-sm" onclick="brAct({action: \'retry\', company_id: ' + jsq(c.id) + '})">Research again</button>' : '') +
+    (c.status === 'skip' || c.status === 'ready' ? '<button class="btn btn-ghost btn-sm" onclick="brAct({action: \'retry\', company_id: ' + jsq(c.id) + '}' +
+      (c.status === 'ready' ? ', ' + jsq('Reject any waiting draft to ' + (c.name || 'this company') + ' and research it again?') : '') + ')">Research again</button>' : '') +
     '</details>').join('');
   const name = {shown: 'Mockup in the email', offered: 'Mockup offered', none: 'No mockup'};
   const split = (d.picture_results || []).length ? '<p class="desc">Replies so far: ' + d.picture_results.map(p =>
