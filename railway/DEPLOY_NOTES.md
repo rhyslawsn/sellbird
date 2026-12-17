@@ -52,3 +52,12 @@ Event sheets: header row found below titles; "Outreach opens"-style columns set 
 `usage_max_percent` (Engine options, default 80) replaces the yaml-only `usage.max_daily_claude_percent`. Over the cap the cycle no longer sleeps an hour: it profiles websites (no Claude calls) and rechecks after the heartbeat interval.
 
 `usage_daily_calls` (default 200) is the daily Claude call budget the usage cap is a percent of.
+
+## Brand research (patch_brand_research.py, brand_research.py)
+Campaigns screen -> Brand research card. While "Only write to researched companies" is on (the default), the Writer writes first emails only for companies that passed; with no site connected it writes none. Each cycle up to 4 companies (cap `research_per_day`): read their site and two Serper searches -> one agent call picks the product, what it goes with and recent news, each with a source and a word-for-word quote that code checks -> `match_recipes` on your site -> one agent call picks the page or none -> `get_recipe_demand` -> `render_placement_mockup`. No product, no fitting page, or no timely reason (`research_require_hook`: news under a year old, a usable rising trend, or an event campaign) = skipped with the reason, people parked as "Nothing to write about yet". An outage on your site retries 3 times.
+Connection: any https MCP server with those three tools plus `find_similar_clients`. Address = engine option `research_source_url`, key = `SELLBIRD_SOURCE_MCP_TOKEN` (saved in the card, or a Railway variable). Use a read-only key.
+Writing: one person per company, one campaign per person, so follow-ups are personal too. Code refuses a draft that doesn't name the product and page, has a number or link not in the facts, puts a result next to a client's name, calls the interest figure searches, says best seller without a source, or that the Sender's gate would refuse. One rewrite, then dropped.
+Mockup: `mockup_share` % of people get it inline (fixed per person), the rest are offered it; replies for each show in the card. Inline needs Resend. An email drafted to show it is held, never sent without it. Pictures are in data/mockups.
+Past clients: one per line, saved by the owner; results are stripped. MCP: brand_research (read), past_clients_propose.
+"Replace them" rejects waiting first emails written before this and takes those people out of their old campaigns.
+Tests: copy railway/tests/test_brand_research.py into a patched tree's tests/ and run it there. The upstream suite needs `SELLBIRD_RESEARCH_REQUIRED=off`.

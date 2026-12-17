@@ -82,6 +82,31 @@ OPTIONS: dict[str, dict] = {
         "label": "Suggest directory pages when nobody fits",
         "help": "A web search for member lists and directories; you choose which to save to Find businesses.",
     },
+    "research_required": {
+        "type": "bool", "default": True, "env": "SELLBIRD_RESEARCH_REQUIRED",
+        "label": "Only write to researched companies",
+        "help": "Sellbird finds each company's best product and a page of yours it suits before writing. No fit, no email. Off: the Writer goes back to ordinary first emails.",
+    },
+    "research_require_hook": {
+        "type": "bool", "default": True, "env": "SELLBIRD_RESEARCH_REQUIRE_HOOK",
+        "label": "Needs a timely reason",
+        "help": "Also skip a company unless there is recent news about them, a recipe getting more interest, or an upcoming event campaign they fit.",
+    },
+    "research_per_day": {
+        "type": "int", "default": 40, "min": 0, "max": 500, "env": "SELLBIRD_RESEARCH_PER_DAY",
+        "label": "Companies to research per day",
+        "help": "Each takes about two Claude calls, plus one or two to write the emails. Raise Claude calls per day (Engine options) along with it.",
+    },
+    "mockup_share": {
+        "type": "int", "default": 50, "min": 0, "max": 100, "env": "SELLBIRD_MOCKUP_SHARE",
+        "label": "First emails that show the mockup (%)",
+        "help": "The rest offer to send it, so you can compare replies. 0 makes no mockups. Pictures in the email need Resend.",
+    },
+    "research_source_url": {
+        "type": "text", "default": "", "env": "SELLBIRD_SOURCE_MCP_URL",
+        "label": "Your site's MCP address",
+        "help": "The https address of the MCP server that knows your pages, their demand and your past clients.",
+    },
     "quiet_hours_work": {
         "type": "bool", "default": True, "env": "SELLBIRD_QUIET_HOURS_WORK",
         "label": "Keep finding people during quiet hours",

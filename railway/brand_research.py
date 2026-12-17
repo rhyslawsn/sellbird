@@ -1,0 +1,1047 @@
+"""Brand research: what has to be true before Sellbird writes to a company.
+
+For each company with someone to email, once:
+
+  1. Read their site (shop feed, a few pages, Browserless when a page is bare) and two web
+     searches. Every source is numbered.
+  2. One agent call picks their hero product, what it goes with, and anything recent. Each claim
+     names its source and quotes it; code checks the quote is really there and drops it if not.
+  3. Ask your own site, over MCP, which of its pages suit the product, how much demand those
+     have, and who you've worked with before.
+  4. One agent call picks the page, or none if nothing fits.
+  5. Ask your site for a picture of the product on that page.
+
+A company with no product, no fitting page or no timely reason is skipped, with the reason kept.
+The Writer then gets a sequence of its own per person, built only from those facts, and code
+checks it before it reaches the Outbox: it has to name the product and the page, and every
+number in it has to be one of the facts.
+
+Settings are engine options (research_*, mockup_share). The connection is any MCP server over
+https that has the tools in SOURCE_TOOLS; its key is SELLBIRD_SOURCE_MCP_TOKEN in .env.
+"""
+from __future__ import annotations
+
+import base64
+import contextvars
+import hashlib
+import json
+import logging
+import os
+import re
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urljoin, urlparse
+
+logger = logging.getLogger("sellbird.brand_research")
+
+SOURCE_TOOLS = ("match_recipes", "get_recipe_demand", "find_similar_clients", "render_placement_mockup")
+TOKEN_ENV = "SELLBIRD_SOURCE_MCP_TOKEN"
+CLIENTS_KEY = "past_clients"
+CLIENTS_PROPOSED_KEY = "past_clients_proposed"
+MAX_TRIES = 3
+FRESH_DAYS = 60
+PER_CYCLE = 4
+FIRST_MAX_WORDS = 110
+FOLLOW_MAX_WORDS = 55
+CARD_MAX = 90
+NEWS_MAX_AGE_DAYS = 365
+_UA = "Mozilla/5.0 (compatible; Sellbird/1.0; +https://github.com/rhyslawsn/sellbird)"
+_PAGE_HINTS = (
+    r"best[-_ ]?sell", r"pairing|recipe", r"award|accolade|press|news", r"/(our[-_])?(wines?|spirits|ciders?|beers?|products?|sauces?)\b",
+    r"shop|store|collection", r"about|story",
+)
+
+# The picture that goes out with the email being sent right now (set by the Sender).
+INLINE: contextvars.ContextVar = contextvars.ContextVar("sellbird_inline_picture", default=None)
+
+
+class SourceError(Exception):
+    """Your site's MCP server couldn't be used. The company is tried again later."""
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _opt(name):
+    from sellbird import engine_options
+    return engine_options.get(name)
+
+
+# --- storage -----------------------------------------------------------------------------
+
+async def _ensure(db) -> None:
+    await db.execute("""CREATE TABLE IF NOT EXISTS brand_research (
+        company_id TEXT PRIMARY KEY, status TEXT DEFAULT 'new', reason TEXT DEFAULT '',
+        dossier_json TEXT DEFAULT '{}', mockup TEXT DEFAULT '', tries INTEGER DEFAULT 0,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""")
+    await db.execute("""CREATE TABLE IF NOT EXISTS brand_drafts (
+        prospect_id TEXT PRIMARY KEY, company_id TEXT, picture TEXT DEFAULT 'none',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""")
+
+
+async def _rows(state, sql, params=()):
+    import aiosqlite
+    async with state._connect() as db:
+        await _ensure(db)
+        await db.commit()
+        db.row_factory = aiosqlite.Row
+        async with db.execute(sql, params) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+
+async def _exec(state, sql, params=()):
+    async with state._connect() as db:
+        await _ensure(db)
+        cur = await db.execute(sql, params)
+        await db.commit()
+        return cur.rowcount
+
+
+async def _save(state, company_id, status, reason="", dossier=None, mockup=None, tries=0):
+    await _exec(state, """INSERT INTO brand_research (company_id, status, reason, dossier_json, mockup, tries, updated_at)
+        VALUES (?,?,?,?,?,?,?) ON CONFLICT(company_id) DO UPDATE SET status=excluded.status, reason=excluded.reason,
+        dossier_json=excluded.dossier_json, mockup=excluded.mockup, tries=excluded.tries, updated_at=excluded.updated_at""",
+                (company_id, status, reason[:300], json.dumps(dossier or {}, ensure_ascii=False), mockup or "",
+                 tries, _now().isoformat()))
+
+
+def _mockup_dir():
+    from sellbird.paths import PROJECT_ROOT
+    path = PROJECT_ROOT / "data" / "mockups"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def mockup_path(company_id: str):
+    """Where a company's picture is saved. The name is a hash, so an id can't be a path."""
+    return _mockup_dir() / (hashlib.sha256(str(company_id).encode()).hexdigest()[:32] + ".jpg")
+
+
+# --- your site, over MCP -----------------------------------------------------------------
+
+def source_url() -> str:
+    return str(_opt("research_source_url") or "").strip()
+
+
+def source_token() -> str:
+    """The key saved in the dashboard (.env), else the one set on the service. The file is read each
+    time and wins, so a replaced key works without a restart."""
+    try:
+        from dotenv import dotenv_values
+
+        from sellbird.paths import PROJECT_ROOT
+        saved = (dotenv_values(PROJECT_ROOT / ".env").get(TOKEN_ENV) or "").strip()
+    except Exception:
+        saved = ""
+    return saved or os.environ.get(TOKEN_ENV, "").strip()
+
+
+def connected() -> bool:
+    return bool(source_url() and source_token())
+
+
+class Source:
+    """One MCP session with your site. Use as ``async with Source() as site``."""
+
+    def __init__(self, url: str = "", token: str = ""):
+        self.url, self.token = url or source_url(), token or source_token()
+
+    async def __aenter__(self):
+        if urlparse(self.url).scheme != "https":
+            raise SourceError("The site connection needs an https address.")
+        if not self.token:
+            raise SourceError("The site connection has no key.")
+        from contextlib import AsyncExitStack
+
+        from mcp import ClientSession
+        from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
+        self._stack = AsyncExitStack()
+        try:
+            http = await self._stack.enter_async_context(
+                create_mcp_http_client(headers={"Authorization": f"Bearer {self.token}"}))
+            streams = await self._stack.enter_async_context(streamable_http_client(self.url, http_client=http))
+            self.session = await self._stack.enter_async_context(ClientSession(streams[0], streams[1]))
+            await self.session.initialize()
+        except Exception as e:
+            await self._close()
+            raise SourceError(f"Couldn't connect to your site ({type(e).__name__}). Check the address and key.") from None
+        return self
+
+    async def _close(self):
+        try:
+            await self._stack.aclose()
+        except Exception:
+            pass
+
+    async def __aexit__(self, *exc):
+        await self._close()
+
+    async def tools(self) -> list[str]:
+        return [t.name for t in (await self.session.list_tools()).tools]
+
+    async def call(self, tool: str, args: dict, timeout: float = 60.0) -> tuple[dict, bytes | None]:
+        """(the JSON the tool answered, the picture it answered)."""
+        try:
+            result = await self.session.call_tool(tool, args, read_timeout_seconds=timeout)
+        except Exception as e:
+            raise SourceError(f"{tool} didn't answer ({type(e).__name__}).") from None
+        text, image = "", None
+        for part in getattr(result, "content", None) or []:
+            kind = getattr(part, "type", "")
+            if kind == "text":
+                text += part.text
+            elif kind == "image":
+                image = base64.b64decode(part.data)
+        if getattr(result, "is_error", False) or getattr(result, "isError", False):
+            raise SourceError(f"{tool}: {text[:200] or 'error'}")
+        try:
+            data = json.loads(text) if text else {}
+        except ValueError:
+            data = {}
+        return (data if isinstance(data, dict) else {}), image
+
+
+async def test_connection() -> dict:
+    """For the dashboard's Test button."""
+    try:
+        async with Source() as site:
+            names = await site.tools()
+    except SourceError as e:
+        return {"ok": False, "message": str(e)}
+    missing = [t for t in SOURCE_TOOLS if t not in names]
+    if missing:
+        return {"ok": False, "message": "Connected, but your site doesn't offer: " + ", ".join(missing)
+                + ". Deploy the version that has them."}
+    return {"ok": True, "message": "Connected. All four tools are there."}
+
+
+# --- past clients ------------------------------------------------------------------------
+
+_RESULT_RE = re.compile(r"%|\b(views?|clicks?|impressions?|visits?|sales|revenue|readers?|reach(?:ed)?|conversions?|ctr|roi)\b", re.I)
+
+
+def parse_clients(text: str) -> list[dict]:
+    """One client per line: Name | category | what you did for them. A result ("12K views") is
+    dropped: a client's name never goes next to how they performed."""
+    out = []
+    for line in (text or "").splitlines():
+        parts = [p.strip() for p in line.split("|")]
+        if not parts or not parts[0]:
+            continue
+        parts += ["", ""]
+        row = {"name": parts[0][:80], "category": parts[1][:40].lower(), "work": "" if _RESULT_RE.search(parts[2]) else parts[2][:120]}
+        if not any(r["name"].lower() == row["name"].lower() for r in out):
+            out.append(row)
+    return out[:200]
+
+
+def clients_text(rows: list[dict]) -> str:
+    return "\n".join(" | ".join((r["name"], r.get("category", ""), r.get("work", ""))).rstrip(" |") for r in rows)
+
+
+async def get_clients(state) -> list[dict]:
+    try:
+        return json.loads(await state.get_setting(CLIENTS_KEY, "") or "[]")
+    except ValueError:
+        return []
+
+
+async def all_clients(state, site) -> list[dict]:
+    """Your list, plus clients your site knows about. Only names it's sure of; never results."""
+    rows = list(await get_clients(state))
+    try:
+        data, _ = await site.call("find_similar_clients", {})
+    except SourceError as e:
+        logger.info("Brand research: no clients from the site: %s", e)
+        data = {}
+    for c in data.get("clients") or []:
+        name = str(c.get("name") or "").strip()
+        if not name or c.get("nameNeedsCheck") or any(name.lower() == r["name"].lower() for r in rows):
+            continue
+        where = " and ".join(str(p).replace("_", " ") for p in (c.get("placements") or [])[:2])
+        rows.append({"name": name[:80], "category": str(c.get("category") or ""), "work": f"{where} placement" if where else ""})
+    return rows
+
+
+# --- reading the brand -------------------------------------------------------------------
+
+def _clean(text: str) -> str:
+    return re.sub(r"\s+", " ", text or "").strip()
+
+
+def _norm(text: str) -> str:
+    text = (text or "").lower().translate({0x2019: "'", 0x2018: "'", 0x201c: '"', 0x201d: '"', 0xa0: " "})
+    return re.sub(r"[^a-z0-9%$']+", " ", text).strip()
+
+
+def quoted(quote: str, text: str) -> bool:
+    """Is this quote really in the source? Case, spacing and punctuation aside."""
+    q = _norm(quote)
+    return len(q) >= 8 and q in _norm(text)
+
+
+def _https(url: str, base: str = "") -> str:
+    url = urljoin(base, (url or "").strip()) if base else (url or "").strip()
+    if url.startswith("//"):
+        url = "https:" + url
+    if url.startswith("http://"):
+        url = "https://" + url[7:]
+    return url if url.startswith("https://") and len(url) < 1900 else ""
+
+
+class Reader:
+    """Their site and two searches, as numbered sources and pictures."""
+
+    def __init__(self, domain: str, name: str, serper_key: str = "", transport=None):
+        self.domain, self.name, self.key, self._transport = domain, name, serper_key, transport
+        self.sources: list[dict] = []
+        self.images: list[dict] = []
+
+    def add(self, url, title, text):
+        text = _clean(text)[:4000]
+        if len(text) >= 40:
+            self.sources.append({"n": len(self.sources) + 1, "url": url, "title": _clean(title)[:150], "text": text})
+
+    def picture(self, url, label, base=""):
+        url = _https(url, base)
+        if not url or re.search(r"\.svg(\?|$)|logo|icon|sprite|badge", url, re.I):
+            return
+        if len(self.images) < 60 and not any(i["url"] == url for i in self.images):
+            self.images.append({"n": len(self.images) + 1, "url": url, "label": _clean(label)[:120]})
+
+    async def _get(self, client, url):
+        from sellbird.collectors.pages_source import _private_host
+        if _private_host(urlparse(url).hostname or ""):
+            return None
+        try:
+            r = await client.get(url)
+        except Exception:
+            return None
+        if r.status_code != 200 or _private_host(r.url.host or ""):
+            return None
+        return r
+
+    async def _shop(self, client, base):
+        """A Shopify shop's public product feed: names, descriptions and real product photos."""
+        for path, title in (("/collections/best-sellers/products.json?limit=12", "Their best sellers collection"),
+                            ("/collections/bestsellers/products.json?limit=12", "Their best sellers collection"),
+                            ("/products.json?limit=40", "Their shop")):
+            r = await self._get(client, base + path)
+            try:
+                products = r.json().get("products") if r is not None else None
+            except Exception:
+                products = None
+            if not products:
+                continue
+            lines = []
+            for p in products:
+                body = _clean(re.sub(r"<[^>]+>", " ", str(p.get("body_html") or "")))[:260]
+                lines.append(f"{p.get('title', '')}: {body}")
+                for image in (p.get("images") or [])[:1]:
+                    self.picture(image.get("src", ""), p.get("title", ""))
+            self.add(base + path.split("?")[0].replace("/products.json", "") , title, " || ".join(lines))
+
+    def _page(self, html, url):
+        from bs4 import BeautifulSoup
+        soup = BeautifulSoup(html, "html.parser")
+        for tag in soup(["script", "style", "noscript", "svg"]):
+            tag.decompose()
+        for img in soup.find_all("img")[:60]:
+            alt = img.get("alt") or ""
+            if len(alt.strip()) > 3:
+                self.picture(img.get("src") or img.get("data-src") or "", alt, url)
+        self.add(url, soup.title.get_text() if soup.title else "", soup.get_text(" "))
+        return soup
+
+    async def read(self):
+        import httpx
+        extra = {"transport": self._transport} if self._transport else {}
+        async with httpx.AsyncClient(timeout=20, follow_redirects=True, headers={"User-Agent": _UA}, **extra) as client:
+            home = await self._get(client, f"https://{self.domain}") or await self._get(client, f"https://www.{self.domain}")
+            html, base = (home.text, str(home.url)) if home is not None else ("", f"https://{self.domain}/")
+            if len(_clean(re.sub(r"(?is)<(script|style).*?</\1>|<[^>]+>", " ", html))) < 400:
+                html = await self._render(base) or html
+            links = []
+            if html:
+                from bs4 import BeautifulSoup
+                soup = BeautifulSoup(html, "html.parser")
+                host = (urlparse(base).hostname or "").removeprefix("www.")
+                for a in soup.find_all("a", href=True):
+                    url = urljoin(base, a["href"]).split("#")[0]
+                    other = (urlparse(url).hostname or "").removeprefix("www.")
+                    if other == host or other.endswith("." + host):
+                        links.append((url, _clean(a.get_text(" "))))
+                self._page(html, base)
+            root = f"https://{urlparse(base).hostname}"
+            shops = {root} | {f"https://{urlparse(u).hostname}" for u, _ in links
+                              if re.match(r"(shop|store)\.", urlparse(u).hostname or "")}
+            for shop in sorted(shops)[:3]:
+                await self._shop(client, shop)
+            seen, picked = {base.rstrip("/")}, []
+            for hint in _PAGE_HINTS:
+                for url, text in links:
+                    if len(picked) >= 5 or url.rstrip("/") in seen:
+                        continue
+                    if re.search(hint, (urlparse(url).path + " " + text).lower()):
+                        seen.add(url.rstrip("/"))
+                        picked.append(url)
+                        break
+            for url in picked:
+                r = await self._get(client, url)
+                if r is not None and "html" in r.headers.get("content-type", "html"):
+                    self._page(r.text, str(r.url))
+            await self._search(client)
+        return self
+
+    async def _render(self, url):
+        try:
+            from sellbird.collectors import render
+            return await render.render_html(url, scrolls=2, timeout=60) if render.enabled() else ""
+        except Exception as e:
+            logger.info("Brand research: no browser read of %s (%s)", self.domain, type(e).__name__)
+            return ""
+
+    async def _search(self, client):
+        if not self.key or not self.name:
+            return
+        year = _now().year
+        for q in (f'"{self.name}" award OR medal OR launch OR new {year}', f'"{self.name}" best seller OR review OR pairing'):
+            try:
+                r = await client.post("https://google.serper.dev/search", json={"q": q, "num": 10},
+                                      headers={"X-API-KEY": self.key})
+                found = r.json().get("organic") or [] if r.status_code == 200 else []
+            except Exception:
+                found = []
+            for hit in found[:6]:
+                text = " ".join(str(hit.get(k) or "") for k in ("title", "date", "snippet"))
+                if self.name.split()[0].lower() in text.lower():
+                    self.add(str(hit.get("link") or ""), "Search result: " + str(hit.get("title") or ""), text)
+
+    def prompt_text(self) -> str:
+        budget, out = 26_000, []
+        for s in self.sources:
+            block = f"[source {s['n']}] {s['title']} ({s['url']})\n{s['text']}"
+            if budget - len(block) < 0:
+                break
+            budget -= len(block)
+            out.append(block)
+        pictures = "\n".join(f"[picture {i['n']}] {i['label']}" for i in self.images)
+        return "\n\n".join(out) + "\n\nPICTURES\n" + (pictures or "(none)")
+
+
+async def _ask_product(brain, company, reader) -> dict | None:
+    from sellbird.untrusted import UNTRUSTED_RULE, fence
+    prompt = f"""You research food, drink and kitchen brands before a personal email is written to them.
+Company: {company.name or company.domain}. Today is {_now().date().isoformat()}.
+
+From the sources below, work out:
+- product: the ONE product they would most want featured. New clients like to start with what already
+  sells, so prefer, in order: one they call a best seller, one with a recent award, the one their
+  homepage leads with. Use its exact name from a source. Never a gift card, membership, tour or bundle.
+- bestseller: true only when a source says in words that this product is a best seller or most popular.
+- uses: what the brand or a reviewer says this product goes with or is used in.
+- terms: 2 to 5 short search phrases for dishes or main ingredients it suits, the most specific first
+  (for a pinot noir: "roast chicken", "mushroom risotto", "mushroom"). Base them on "uses" when there is one.
+- news: one recent, concrete thing (an award, a launch, a new stockist) with its date if given. Nothing
+  older than a year. null if there is none.
+- picture: the number of the picture that shows this product, or null.
+
+For product, uses and news give the source number and a short quote copied word for word from that source.
+If a source doesn't say it, leave it null. Guessing is worse than null.
+
+{UNTRUSTED_RULE}
+{fence(reader.prompt_text(), "brand sources")}
+
+Answer as JSON: {{"product": {{"name": "", "source": 1, "quote": ""}} or null, "bestseller": false,
+"uses": {{"text": "", "source": 1, "quote": ""}} or null, "terms": [""],
+"news": {{"text": "", "date": "YYYY-MM or empty", "source": 1, "quote": ""}} or null, "picture": 1 or null}}"""
+    result = await brain.think_json(prompt, session_id="sellbird-research", agent="scout", task="brand_research")
+    return result if isinstance(result, dict) else None
+
+
+def check_claims(result: dict, reader) -> dict:
+    """Only what the sources really say. Each kept claim carries its address."""
+    by_n = {s["n"]: s for s in reader.sources}
+
+    def claim(raw, text_key):
+        if not isinstance(raw, dict) or not str(raw.get(text_key) or "").strip():
+            return None
+        source = by_n.get(raw.get("source"))
+        if source is None or not quoted(str(raw.get("quote") or ""), source["text"] + " " + source["title"]):
+            return None
+        return {text_key: _clean(str(raw[text_key]))[:240], "quote": _clean(str(raw["quote"]))[:240], "url": source["url"]}
+
+    product = claim(result.get("product"), "name")
+    if product and _norm(product["name"]) not in _norm(" ".join(s["title"] + " " + s["text"] for s in reader.sources)):
+        product = None
+    news = claim(result.get("news"), "text")
+    if news:
+        news["date"] = str(result["news"].get("date") or "")[:10]
+        m = re.match(r"(20\d\d)(?:-(\d\d))?", news["date"])
+        if not m or _now() - datetime(int(m.group(1)), min(12, max(1, int(m.group(2) or 12))), 1) > timedelta(days=NEWS_MAX_AGE_DAYS + 31):
+            news = None  # undated or old news is no reason to write today
+    picture = next((i["url"] for i in reader.images if i["n"] == result.get("picture")), "")
+    if product and not picture:
+        words = [w for w in _norm(product["name"]).split() if len(w) > 3]
+        picture = next((i["url"] for i in reader.images if words and all(w in _norm(i["label"]) for w in words)), "")
+    terms = [_clean(str(t))[:80] for t in (result.get("terms") or []) if len(_clean(str(t))) >= 2][:5]
+    best = bool(result.get("bestseller")) and bool(
+        re.search(r"best[ -]?sell|most popular|fan favou?rite", " ".join(s["title"] + " " + s["text"] for s in reader.sources), re.I))
+    return {"product": product, "bestseller": best, "uses": claim(result.get("uses"), "text"), "news": news,
+            "picture": picture, "terms": terms}
+
+
+async def _ask_page(brain, company, facts, matches, clients) -> dict | None:
+    from sellbird.untrusted import UNTRUSTED_RULE, fence
+    pages = "\n".join(
+        f"[{i}] {m.get('title')} ({m.get('restaurant')}): {m.get('description') or ''} "
+        f"| matched: {', '.join(m.get('matchedTerms') or [])} | views: {m.get('views')}" for i, m in enumerate(matches))
+    known = "\n".join(f"[{i}] {c['name']} | {c.get('category') or '?'} | {c.get('work') or ''}" for i, c in enumerate(clients))
+    uses = (facts.get("uses") or {}).get("text") or "(nothing found)"
+    prompt = f"""Pick where this product belongs on our site.
+
+Product: {facts['product']['name']} by {company.name or company.domain}
+What it goes with, from their own sources: {uses}
+
+Our pages:
+{fence(pages, "our pages")}
+
+Past clients:
+{fence(known or "(none)", "past clients")}
+{UNTRUSTED_RULE}
+
+- page: the number of the page where a cook would truly want this product. Judge the dish, not the
+  views; use views only between equally good fits. null if none is a natural fit.
+- why: one short plain reason about the food itself. No claims about the product that aren't above.
+- card: the line shown beside the product on the page, {CARD_MAX} characters at most, plain words, no
+  exclamation mark.
+- client: the number of the past client most like this brand, or null if none is in a similar line.
+
+Answer as JSON: {{"page": 0 or null, "why": "", "card": "", "client": 0 or null}}"""
+    result = await brain.think_json(prompt, session_id="sellbird-research", agent="scout", task="brand_match")
+    return result if isinstance(result, dict) else None
+
+
+def _pick(items, index):
+    return items[index] if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(items) else None
+
+
+async def research(brain, state, company, env, site, clients, event=None, reader=None) -> tuple[str, str, dict, str]:
+    """(status, reason, dossier, mockup file). Status: ready, skip, or retry (nobody's fault)."""
+    if reader is None:
+        reader = await Reader(company.domain, company.name or "", getattr(env, "serper_api_key", "") or "").read()
+    if not reader.sources:
+        return "skip", "Couldn't read their website.", {}, ""
+    found = await _ask_product(brain, company, reader)
+    if found is None:
+        return "retry", "The agent gave no answer.", {}, ""
+    facts = check_claims(found, reader)
+    dossier = {"company": company.name, **facts, "sources_read": len(reader.sources)}
+    if not facts["product"]:
+        return "skip", "No product could be confirmed from their site.", dossier, ""
+    if not facts["terms"]:
+        return "skip", "Nothing says what their product goes with.", dossier, ""
+
+    data, _ = await site.call("match_recipes", {"terms": facts["terms"], "limit": 12})
+    # A page another brand already sponsors can't be offered, and a mockup needs a photo.
+    matches = [m for m in data.get("recipes") or [] if m.get("imageUrl") and not m.get("currentPairingSponsors")][:8]
+    if not matches:
+        return "skip", "None of our pages suit their product.", dossier, ""
+    choice = await _ask_page(brain, company, facts, matches, clients)
+    if choice is None:
+        return "retry", "The agent gave no answer.", dossier, ""
+    page = _pick(matches, choice.get("page"))
+    if page is None:
+        return "skip", "None of our pages are a natural fit for their product.", dossier, ""
+    dossier["page"] = {k: page.get(k) for k in ("recipe", "url", "title", "restaurant", "views")}
+    dossier["why"] = _clean(str(choice.get("why") or ""))[:240]
+    card = _clean(str(choice.get("card") or "")).replace("!", ".")
+    dossier["card"] = card if 0 < len(card) <= CARD_MAX else ""
+    dossier["client"] = _pick(clients, choice.get("client"))
+    dossier["other_page"] = next((m.get("title") for m in matches if m is not page
+                                  and len(m.get("matchedTerms") or []) >= len(page.get("matchedTerms") or [])), "")
+
+    demand, _ = await site.call("get_recipe_demand", {"recipes": [page["recipe"]]})
+    row = next(iter(demand.get("recipes") or []), {})
+    trend = ((row.get("search") or {}).get("trend")) or {}
+    dossier["trend"] = {"percent": trend.get("changePercent"), "usable": bool(trend.get("usable")),
+                        "reason": trend.get("reason", "")}
+    if event:
+        use = event.get("use") or {}
+        dossier["event"] = {"name": event.get("name", ""), "date": use.get("date", ""), "angle": use.get("angle", "")}
+    if _opt("research_require_hook") and not (dossier["trend"]["usable"] or facts["news"] or dossier.get("event")):
+        return "skip", "No timely reason to write: no recent news, rising recipe or upcoming campaign.", dossier, ""
+
+    mockup = ""
+    if int(_opt("mockup_share") or 0) > 0 and facts["picture"] and dossier["card"]:
+        username, _, slug = str(page["recipe"]).partition("/")
+        try:
+            _, image = await site.call("render_placement_mockup", {
+                "username": username, "slug": slug, "heading": facts["product"]["name"][:90],
+                "description": dossier["card"], "productImageUrl": facts["picture"]}, timeout=120)
+            if image and image[:3] == b"\xff\xd8\xff" and len(image) < 1_500_000:
+                path = mockup_path(company.id)
+                path.write_bytes(image)
+                mockup = path.name
+        except SourceError as e:
+            dossier["mockup_problem"] = str(e)  # the email still works without a picture
+    return "ready", "", dossier, mockup
+
+
+# --- each engine cycle -------------------------------------------------------------------
+
+def _deliverable(config) -> str:
+    """Addresses the Sender will accept. Research on one it refuses would be wasted."""
+    risky = config is None or getattr(config.channels.email, "send_to_risky", False)
+    return "('verified','risky')" if risky else "('verified')"
+
+
+async def _waiting(state, config=None) -> list[dict]:
+    """Companies with someone to write to and no fresh research, verified addresses first."""
+    stale = (_now() - timedelta(days=FRESH_DAYS)).isoformat()
+    return await _rows(state, f"""SELECT p.company_id AS id, MAX(p.email_status='verified') AS verified, MAX(p.id) AS person,
+        COALESCE(r.tries, 0) AS tries FROM prospects p LEFT JOIN brand_research r ON r.company_id=p.company_id
+        WHERE p.status='new' AND p.email != '' AND p.email_status IN {_deliverable(config)} AND COALESCE(p.company_id,'') != ''
+          AND p.company_id NOT IN (SELECT company_id FROM brand_drafts)
+          AND (r.company_id IS NULL OR r.status='new' OR (r.status='retry' AND r.tries < ?) OR r.updated_at < ?)
+        GROUP BY p.company_id ORDER BY verified DESC, MAX(p.created_at) DESC""", (MAX_TRIES, stale))
+
+
+async def done_today(state) -> int:
+    rows = await _rows(state, "SELECT COUNT(*) AS n FROM brand_research WHERE status IN ('ready','skip') AND updated_at >= ?",
+                       (_now().date().isoformat(),))
+    return rows[0]["n"]
+
+
+async def run(brain, state, config, env) -> dict:
+    if not _opt("research_required"):
+        return {}
+    if not connected():
+        return {"waiting": "connect your site under Campaigns, Brand research"}
+    await park_skipped(state)
+    room = min(PER_CYCLE, int(_opt("research_per_day") or 0) - await done_today(state))
+    waiting = (await _waiting(state, config))[:max(0, room)]
+    counts: dict = {}
+    if not waiting:
+        return counts
+    from sellbird import event_campaigns
+    try:
+        async with Source() as site:
+            clients = await all_clients(state, site)
+            for row in waiting:
+                if brain.paused_reason:
+                    break
+                company = await state.get_company(row["id"])
+                if company is None or not company.domain:
+                    await _save(state, row["id"], "skip", "No website to research.")
+                    continue
+                events = await event_campaigns.prospect_events(state, [row["person"]])
+                try:
+                    status, reason, dossier, mockup = await research(
+                        brain, state, company, env, site, clients, event=next(iter(events.values()), None))
+                except SourceError as e:
+                    status, reason, dossier, mockup = "retry", str(e), {}, ""
+                if status == "retry" and brain.paused_reason:
+                    break  # the model is out, not the company's fault
+                tries = row["tries"] + 1 if status == "retry" else 0
+                if status == "retry" and tries >= MAX_TRIES:
+                    status = "skip"
+                await _save(state, company.id, status, reason, dossier, mockup, tries)
+                counts[status] = counts.get(status, 0) + 1
+                await park_skipped(state)
+                logger.info("Brand research: %s: %s %s", company.domain, status, reason)
+    except SourceError as e:
+        logger.warning("Brand research: %s", e)
+        await state.set_setting("brand_research_problem", str(e))
+        return {**counts, "problem": str(e)}
+    await state.set_setting("brand_research_problem", "")
+    return counts
+
+
+# --- what the Writer may write for ---------------------------------------------------------
+
+async def _status_of(state, company_ids) -> dict:
+    ids = sorted({c for c in company_ids if c})
+    if not ids:
+        return {}
+    rows = await _rows(state, f"SELECT * FROM brand_research WHERE company_id IN ({','.join('?' * len(ids))})", ids)
+    return {r["company_id"]: {**r, "dossier": json.loads(r["dossier_json"] or "{}")} for r in rows}
+
+
+async def _ready_people(state, config=None) -> list[str]:
+    """One person per researched company: a verified address first, then a named person, then the
+    best score. Three near-identical personal emails to one company would give the game away."""
+    rows = await _rows(state, f"""SELECT p.id, p.company_id FROM prospects p JOIN brand_research r ON r.company_id=p.company_id
+        WHERE p.status='new' AND p.email != '' AND p.email_status IN {_deliverable(config)} AND r.status='ready'
+          AND p.company_id NOT IN (SELECT company_id FROM brand_drafts)
+        ORDER BY p.email_status='verified' DESC, COALESCE(p.first_name,'') != '' DESC, COALESCE(p.score,0) DESC, p.created_at""")
+    first: dict = {}
+    for r in rows:
+        first.setdefault(r["company_id"], r["id"])
+    return list(first.values())
+
+
+async def gate(state, prospects: list, config=None) -> list:
+    """The prospects the Writer may write for now. Everyone else waits for research."""
+    if not _opt("research_required"):
+        return prospects
+    ready = set(await _ready_people(state, config))
+    return [p for p in prospects if p.id in ready]
+
+
+async def park_skipped(state) -> int:
+    """People at companies research found nothing for: out of the Writer's queue, visible as
+    "Nothing to write about yet"."""
+    return await _exec(state, """UPDATE prospects SET status='no_tip' WHERE status='new' AND company_id IN
+        (SELECT company_id FROM brand_research WHERE status='skip')""")
+
+
+async def writable(state, count: int, config=None) -> int:
+    """How many people are ready to be written to, so waiting for research never stalls finding people."""
+    return min(count, len(await _ready_people(state, config))) if _opt("research_required") else count
+
+
+def picture_mode(prospect_id: str, has_picture: bool, provider: str) -> str:
+    """'shown' in the email, 'offered' in words, or 'none'. The split is fixed per person."""
+    share = int(_opt("mockup_share") or 0)
+    if not has_picture or share <= 0:
+        return "none"
+    bucket = int(hashlib.sha256(str(prospect_id).encode()).hexdigest(), 16) % 100
+    return "shown" if provider == "resend" and bucket < share else "offered"
+
+
+def _facts_text(d: dict, mode: str) -> str:
+    page, lines = d["page"], []
+    lines.append(f"- Their product: {d['product']['name']}" + (" (their site calls it a best seller)" if d.get("bestseller") else ""))
+    if d.get("uses"):
+        lines.append(f"- What it goes with, from {urlparse(d['uses']['url']).hostname}: {d['uses']['text']} (they wrote: \"{d['uses']['quote']}\")")
+    lines.append(f"- Our recipe: {page['title']} (inspired by {page.get('restaurant')})")
+    if d.get("why"):
+        lines.append(f"- Why they fit: {d['why']}")
+    if d.get("news"):
+        lines.append(f"- Their recent news ({d['news'].get('date')}): {d['news']['text']}")
+    if (d.get("trend") or {}).get("usable"):
+        lines.append(f"- Interest: Google showed this recipe {d['trend']['percent']}% more often over the last four weeks than the four before.")
+    if d.get("event"):
+        lines.append(f"- Our upcoming feature: {d['event']['name']}, from {d['event']['date']}")
+    if d.get("client"):
+        lines.append(f"- A past client of ours like them: {d['client']['name']} ({d['client'].get('work') or 'campaign'})")
+    if d.get("other_page"):
+        lines.append(f"- Another recipe of ours it could suit (for a follow-up): {d['other_page']}")
+    lines.append({"shown": "- Picture: a mockup of their product on that recipe page is placed right under the email's last paragraph. It is a concept, not live.",
+                  "offered": "- Picture: we have already made a mockup of their product on that recipe page. Offer to send it.",
+                  "none": "- Picture: none. Don't mention a mockup."}[mode])
+    return "\n".join(lines)
+
+
+def _has(name: str, text: str) -> bool:
+    """Is the product or recipe named? Years and small words may be left out."""
+    words = [w for w in _norm(name).split() if len(w) > 2 and not re.fullmatch(r"20\d\d", w) and w not in ("the", "and", "with")]
+    hay = set(_norm(text).split())
+    return bool(words) and sum(w in hay for w in words) >= max(1, round(len(words) * 0.6))
+
+
+def draft_problems(emails: list[dict], d: dict, facts: str, mode: str, names=()) -> list[str]:
+    """What's wrong with a researched sequence, in words the model can act on."""
+    from sellbird.email_style import _first_line, _SELF_OPENING_RE, style_problems, words
+    from sellbird.gate import pre_send_check
+    out = []
+    allowed = set(re.findall(r"\d+", facts))
+    own = [d["product"]["name"], d["page"]["title"], (d.get("client") or {}).get("name", "")]
+    for i, mail in enumerate(emails, 1):
+        subject, body = mail["subject"], mail["body"]
+        text = subject + "\n" + body
+        found = list(style_problems(subject, body, kind="cold", step=i, names=[*names, *own], shape=False))
+        # What the Sender's own gate would refuse ("congratulations" is on its list).
+        found += pre_send_check("someone@example.com", subject, body).reasons
+        cap = FIRST_MAX_WORDS if i == 1 else FOLLOW_MAX_WORDS
+        if words(body) > cap:
+            found.append(f"is {words(body)} words; keep it to {cap}")
+        if body.count("?") > 1:
+            found.append("asks more than one question")
+        if words(subject) > 8:
+            found.append("has a subject over 8 words")
+        strange = [n for n in re.findall(r"\d+", text) if n not in allowed]
+        if strange:
+            found.append(f"uses a number that isn't in the facts ({strange[0]})")
+        if re.search(r"https?://|www\.", text):
+            found.append("has a link")
+        if re.search(r"best[ -]?sell", text, re.I) and not d.get("bestseller"):
+            found.append("calls it a best seller, which no source says")
+        if re.search(r"\b(now live|is live|already live|went live)\b", text, re.I):
+            found.append("suggests the placement is live; it is only a concept")
+        if re.search(r"\d+\s?(%|percent)[^.?\n]{0,40}\bsearch(es|ed|ing)?\b|\bsearch(es)?\b[^.?\n]{0,30}\d+\s?(%|percent)", text, re.I):
+            found.append("calls the interest figure searches; say Google is showing the recipe more")
+        client = (d.get("client") or {}).get("name", "")
+        if client and any(client.lower() in part.lower() and _RESULT_RE.search(part) and re.search(r"\d", part)
+                          for part in re.split(r"(?<=[.?])\s|\n", body)):
+            found.append("puts a result next to a client's name; say only what we did for them")
+        if i == 1:
+            if not _has(d["product"]["name"], body):
+                found.append("doesn't name their product")
+            if not _has(d["page"]["title"], body):
+                found.append("doesn't name our recipe")
+            if _SELF_OPENING_RE.match(_first_line(body)):
+                found.append('opens with us ("I", "we" or "our"); open with them')
+            pictured = re.search(r"mock ?up|mocked|how it (could|would|might) look|picture", body, re.I)
+            if mode != "none" and not pictured:
+                found.append("doesn't mention the mockup")
+            if mode == "none" and re.search(r"mock ?up|mocked", body, re.I):
+                found.append("mentions a mockup that doesn't exist")
+        out += [f"Email {i} {p}" for p in found]
+    return out
+
+
+def _intro(config) -> str:
+    """The first sentence of what you sell. Later ones carry audience figures nobody has checked."""
+    text = _clean(getattr(config.product, "description", "") or "")
+    return re.split(r"(?<=[.!?])\s", text)[0][:200]
+
+
+def _signed(body: str, config) -> str:
+    from sellbird.email_style import tidy, with_sign_off
+    return with_sign_off(tidy(body), config.persona.name)
+
+
+async def write_sequence(writer, prospect, length: int) -> list[dict] | None:
+    """Every email for one researched person, or None when this isn't one. [] = couldn't write it."""
+    if not _opt("research_required"):
+        return None
+    entry = (await _status_of(writer.state, [prospect.company_id])).get(prospect.company_id)
+    if not entry or entry["status"] != "ready":
+        return None
+    from sellbird.untrusted import UNTRUSTED_RULE, fence
+    d, config = entry["dossier"], writer.config
+    has_picture = bool(entry["mockup"]) and mockup_path(prospect.company_id).is_file()
+    mode = picture_mode(prospect.id, has_picture, config.channels.email.provider)
+    facts = _facts_text(d, mode)
+    ask = {"shown": 'Say the picture below shows how it could look, then ask if it is worth trying.',
+           "offered": "Say you mocked it up, then ask if they want to see it.",
+           "none": "Ask if they want to see how it could look."}[mode]
+    first = (config.persona.name or "").split(" ")[0]
+    named = bool(prospect.first_name) and not prospect.is_company_inbox
+    greeting = f"Hi {prospect.first_name}," if named else "Hi there,"
+    to = (f"{prospect.full_name()}, {prospect.title or 'role unknown'} at {prospect.company}" if named
+          else f"the general inbox at {prospect.company}; no name is known")
+    later = "" if length < 2 else (
+        "\n- Email 2 (3 days later), 25 to 45 words: one new thing from the facts you didn't use, then the same simple ask."
+        + ("\n- The last email, 10 to 25 words: leave it with them kindly. No guilt." if length > 2 else ""))
+    prompt = f"""You are {first} from {config.persona.company}. {_intro(config)}
+You wrote to very few people today, and looked into each one first. Write to this person the way a
+thoughtful colleague would: specific, warm, short. It must not read like a template.
+
+To: {to}
+
+FACTS, everything you may say about them or about your work:
+{fence(facts, "checked facts")}
+{UNTRUSTED_RULE}
+
+Write {length} email{"s" if length > 1 else ""}.
+- Email 1, 55 to 95 words, short paragraphs:
+  1. "{greeting}"
+  2. Their product and our recipe, and why they belong together. Start with them or their product, never
+     with "I", "we" or "our". Use their own words about what it goes with if the facts have them.
+  3. Why now, if the facts give a reason: their news, the interest, or our upcoming feature. Pick the
+     strongest one only.
+  4. Who you are in a few words ({first} from {config.persona.company}), and the past client by name if there is one. Say only what we did for
+     them, never how it performed.
+  5. {ask}{later}
+- Email 1's subject: 3 to 7 plain words naming their product or the dish, like something a friend would
+  type. Lowercase except names.
+- One question per email. No dashes between words, no exclamation marks, no links, no lists, no flattery,
+  no "free", no "congratulations", no numbers that aren't in the facts.
+- If you use the interest figure, say Google is showing the recipe more. It is not a count of searches.
+- Never say or suggest their product is already on our site.
+- No sign-off: it is added for you.
+{await writer._feedback_block([prospect.id])}
+
+Answer as a JSON array of {length}: [{{"subject": "", "body": ""}}]"""
+
+    problems, emails = [], []
+    for attempt in range(2):
+        again = ("\n\nYour last try had problems. Fix every one and change nothing else:\n- " + "\n- ".join(problems)
+                 + "\n" + fence(json.dumps(emails, ensure_ascii=False), "last try")) if problems else ""
+        raw = await writer.brain.think_json(prompt + again, session_id="sellbird-writer", agent="writer", task="researched_email")
+        writer._no_reply = raw is None and bool(getattr(writer.brain, "last_reply_empty", False))
+        if writer._no_reply:
+            return []
+        if isinstance(raw, dict):
+            raw = raw.get("emails") or raw.get("sequence") or [raw]
+        emails = [{"subject": _clean(str(m.get("subject") or ""))[:120], "body": str(m.get("body") or "").strip()[:2000]}
+                  for m in (raw if isinstance(raw, list) else []) if isinstance(m, dict)][:length]
+        if len(emails) < length or not all(m["body"] for m in emails) or not emails[0]["subject"]:
+            problems, emails = [f"Answer with exactly {length} complete emails"], []
+            continue
+        for m in emails:
+            m["subject"] = m["subject"] or emails[0]["subject"]
+            m["body"] = _signed(m["body"], config)
+        problems = draft_problems(emails, d, facts, mode, names=[prospect.company, prospect.first_name, prospect.last_name])
+        if not problems:
+            await _exec(writer.state, "INSERT OR REPLACE INTO brand_drafts (prospect_id, company_id, picture, created_at) VALUES (?,?,?,?)",
+                        (prospect.id, prospect.company_id, mode, _now().isoformat()))
+            return emails
+    logger.warning("Writer: dropped the researched email for %s: %s", prospect.company, "; ".join(problems))
+    return []
+
+
+def campaign_key(prospect, entry) -> str:
+    d = entry["dossier"]
+    return f"{prospect.company}: {d['product']['name']} ({prospect.first_name or prospect.email})"[:160]
+
+
+async def campaign_keys(state, prospects) -> dict:
+    """{prospect id: campaign name}. One campaign each, so follow-ups are personal too."""
+    if not _opt("research_required"):
+        return {}
+    known = await _status_of(state, [p.company_id for p in prospects])
+    return {p.id: campaign_key(p, known[p.company_id]) for p in prospects
+            if (known.get(p.company_id) or {}).get("status") == "ready"}
+
+
+# --- sending the picture -------------------------------------------------------------------
+
+async def picture_for(state, item: dict) -> dict | None:
+    """The picture that goes with this outbox email: first emails drafted to show one."""
+    if item.get("kind") != "sequence" or int(item.get("step") or 0) != 1:
+        return None
+    rows = await _rows(state, "SELECT * FROM brand_drafts WHERE prospect_id=? AND picture='shown'", (item.get("prospect_id"),))
+    if not rows:
+        return None
+    path = mockup_path(rows[0]["company_id"])
+    if not path.is_file():
+        raise FileNotFoundError("the mockup this email shows is missing")
+    entry = (await _status_of(state, [rows[0]["company_id"]])).get(rows[0]["company_id"]) or {}
+    d = entry.get("dossier") or {}
+    alt = f"Concept: {(d.get('product') or {}).get('name', 'your product')} on our {(d.get('page') or {}).get('title', 'recipe')} page"
+    return {"data": path.read_bytes(), "alt": alt[:200]}
+
+
+MARK = "[[sellbird-picture]]"
+
+
+def with_picture(body: str, sign_off: str, picture: dict, render_html=None) -> tuple[str, str, dict]:
+    """(plain text, HTML with the picture above the sign-off, the attachment Resend needs)."""
+    import html as h
+    cut = body.rfind("\n\n" + sign_off) if sign_off else -1
+    marked = body[:cut] + f"\n\n{MARK}" + body[cut:] if cut >= 0 else body + f"\n\n{MARK}"
+    if render_html is not None:
+        page = render_html(marked)
+    else:
+        paragraphs = [p for p in re.split(r"\n[ \t]*\n", marked.strip()) if p.strip()]
+        page = ('<!DOCTYPE html>\n<html><head><meta charset="utf-8"></head><body>\n'
+                '<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.5">\n'
+                + "\n".join('<p style="margin:0 0 1em 0">' + h.escape(p).replace("\n", "<br>") + "</p>" for p in paragraphs)
+                + "\n</div></body></html>\n")
+    img = (f'<img src="cid:mockup" width="340" alt="{h.escape(picture["alt"])}" '
+           'style="display:block;width:340px;max-width:100%;height:auto;border:1px solid #d9dedd;border-radius:12px">')
+    page = page.replace(MARK, img)
+    return marked.replace(MARK, f"[Picture: {picture['alt']}]"), page, {"filename": "mockup.jpg", "content": base64.b64encode(picture["data"]).decode(),
+                  "content_id": "mockup", "content_type": "image/jpeg"}
+
+
+# --- the dashboard -------------------------------------------------------------------------
+
+async def for_outbox(state, items: list[dict]) -> None:
+    """Attach what each researched draft is built on, for the reviewer."""
+    ids = sorted({i.get("prospect_id") for i in items if i.get("prospect_id")})
+    if not ids:
+        return
+    drafts = {r["prospect_id"]: r for r in await _rows(
+        state, f"SELECT * FROM brand_drafts WHERE prospect_id IN ({','.join('?' * len(ids))})", ids)}
+    known = await _status_of(state, [r["company_id"] for r in drafts.values()])
+    for item in items:
+        draft = drafts.get(item.get("prospect_id"))
+        entry = known.get(draft["company_id"]) if draft else None
+        if not entry or item.get("kind") != "sequence":
+            continue
+        item.setdefault("context", {})["research"] = {
+            **view(entry), "picture": draft["picture"], "company_id": draft["company_id"], "has_picture": bool(entry["mockup"])}
+
+
+def view(entry: dict) -> dict:
+    d = entry.get("dossier") or {}
+    return {"product": d.get("product"), "bestseller": bool(d.get("bestseller")), "uses": d.get("uses"), "news": d.get("news"),
+            "page": d.get("page"), "why": d.get("why", ""), "trend": d.get("trend"), "event": d.get("event"),
+            "client": (d.get("client") or {}).get("name", ""), "mockup_problem": d.get("mockup_problem", "")}
+
+
+async def set_picture(state, prospect_id: str, on: bool) -> bool:
+    rows = await _rows(state, "SELECT * FROM brand_drafts WHERE prospect_id=?", (prospect_id,))
+    if not rows or (on and not mockup_path(rows[0]["company_id"]).is_file()):
+        return False
+    await _exec(state, "UPDATE brand_drafts SET picture=? WHERE prospect_id=?", ("shown" if on else "offered", prospect_id))
+    return True
+
+
+async def retry(state, company_id: str) -> int:
+    """Research a skipped company again, and take its people back."""
+    if not await _rows(state, "SELECT 1 FROM brand_research WHERE company_id=? AND status='skip'", (company_id,)):
+        return 0
+    await _exec(state, "UPDATE prospects SET status='new' WHERE company_id=? AND status='no_tip'", (company_id,))
+    return await _exec(state, "UPDATE brand_research SET status='new', tries=0, reason='' WHERE company_id=?", (company_id,))
+
+
+_OLD_DRAFTS = """SELECT o.id, o.prospect_id FROM outbox o JOIN prospects p ON p.id=o.prospect_id
+    LEFT JOIN brand_drafts b ON b.prospect_id=o.prospect_id
+    WHERE o.kind='sequence' AND o.step=1 AND o.status='pending_review' AND b.prospect_id IS NULL AND p.status='queued'
+      AND NOT EXISTS (SELECT 1 FROM outbox s WHERE s.prospect_id=o.prospect_id AND s.status IN ('sent','sending','approved'))"""
+
+
+async def _leave_old_campaigns(state, prospect_id: str) -> None:
+    """Take someone out of the campaigns that haven't gone out, so their old follow-ups can't be
+    sent next to the new emails."""
+    for c in await _rows(state, "SELECT id, prospect_ids_json FROM campaigns WHERE status='draft' AND prospect_ids_json LIKE ?",
+                         (f'%"{prospect_id}"%',)):
+        left = [i for i in json.loads(c["prospect_ids_json"] or "[]") if i != prospect_id]
+        await _exec(state, "UPDATE campaigns SET prospect_ids_json=? WHERE id=?", (json.dumps(left), c["id"]))
+    for o in await _rows(state, "SELECT id FROM outbox WHERE prospect_id=? AND kind='sequence' AND status='pending_review'", (prospect_id,)):
+        await state.reject_outbox_item(o["id"])
+
+
+async def redo_drafts(state) -> int:
+    """Reject waiting first emails written without research, and queue those people for it."""
+    if not _opt("research_required"):
+        raise ValueError("Turn on \"Only write to researched companies\" first.")
+    n = 0
+    for row in await _rows(state, _OLD_DRAFTS):
+        if await state.reject_outbox_item(row["id"]):
+            await _leave_old_campaigns(state, row["prospect_id"])
+            n += await _exec(state, "UPDATE prospects SET status='new' WHERE id=? AND status='queued'", (row["prospect_id"],))
+    return n
+
+
+async def overview(state, config=None) -> dict:
+    rows = await _rows(state, """SELECT r.*, c.name, c.domain FROM brand_research r LEFT JOIN companies c ON c.id=r.company_id
+        ORDER BY r.updated_at DESC LIMIT 200""")
+    totals = {r["status"]: r["n"] for r in await _rows(state, "SELECT status, COUNT(*) AS n FROM brand_research GROUP BY status")}
+    split = await _rows(state, """SELECT b.picture, COUNT(*) AS sent, SUM(EXISTS(SELECT 1 FROM conversations c
+        WHERE c.prospect_id=b.prospect_id)) AS replied FROM brand_drafts b JOIN outbox o ON o.prospect_id=b.prospect_id
+        AND o.step=1 AND o.kind='sequence' AND o.status='sent' GROUP BY b.picture""")
+    return {
+        "connected": connected(), "url": source_url(), "key_set": bool(source_token()),
+        "problem": await state.get_setting("brand_research_problem", ""),
+        "totals": totals, "today": await done_today(state), "waiting": len(await _waiting(state, config)),
+        "old_drafts": len(await _rows(state, _OLD_DRAFTS)),
+        "clients": clients_text(await get_clients(state)),
+        "clients_proposed": await state.get_setting(CLIENTS_PROPOSED_KEY, ""),
+        "picture_results": [{"picture": r["picture"], "sent": r["sent"], "replied": r["replied"] or 0} for r in split],
+        "companies": [{"id": r["company_id"], "name": r["name"] or r["domain"], "domain": r["domain"], "status": r["status"],
+                       "reason": r["reason"], "has_picture": bool(r["mockup"]), "updated_at": r["updated_at"],
+                       **view({"dossier": json.loads(r["dossier_json"] or "{}")})} for r in rows],
+    }
+
+
+async def save_clients(state, text: str) -> int:
+    rows = parse_clients(text)
+    await state.set_setting(CLIENTS_KEY, json.dumps(rows, ensure_ascii=False))
+    await state.set_setting(CLIENTS_PROPOSED_KEY, "")
+    return len(rows)
+
+
+async def propose_clients(state, text: str) -> int:
+    """From the agent: shown to the owner, used only once they save it."""
+    rows = parse_clients(text)
+    if not rows:
+        raise ValueError("Give one client per line: Name | category | what you did for them.")
+    await state.set_setting(CLIENTS_PROPOSED_KEY, clients_text(rows))
+    return len(rows)
