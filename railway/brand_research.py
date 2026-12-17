@@ -252,22 +252,26 @@ _RESULT_RE = re.compile(r"%|\b(views?|clicks?|impressions?|visits?|sales|revenue
 
 
 def parse_clients(text: str) -> list[dict]:
-    """One client per line: Name | category | what you did for them. A result ("12K views") is
+    """One client per line: Name | category | what you did for them | performed well (optional, the
+    owner's word that it did). A result ("12K views") is
     dropped: the only result an email may give is the client's ad views, read live from your site."""
     out = []
     for line in (text or "").splitlines():
         parts = [p.strip() for p in line.split("|")]
         if not parts or not parts[0]:
             continue
-        parts += ["", ""]
+        parts += ["", "", ""]
         row = {"name": parts[0][:80], "category": parts[1][:40].lower(), "work": "" if _RESULT_RE.search(parts[2]) else parts[2][:120]}
+        if re.fullmatch(r"(it )?performed (very )?well\.?", parts[3], re.I):
+            row["well"] = True
         if not any(r["name"].lower() == row["name"].lower() for r in out):
             out.append(row)
     return out[:200]
 
 
 def clients_text(rows: list[dict]) -> str:
-    return "\n".join(" | ".join((r["name"], r.get("category", ""), r.get("work", ""))).rstrip(" |") for r in rows)
+    return "\n".join(" | ".join((r["name"], r.get("category", ""), r.get("work", ""),
+                                 "performed well" if r.get("well") else "")).rstrip(" |") for r in rows)
 
 
 async def get_clients(state) -> list[dict]:
@@ -314,7 +318,9 @@ def client_line(c: dict) -> str:
         return ""
     recent = (c.get("started") or "") >= (_now() - timedelta(days=RECENT_DAYS)).date().isoformat()
     start = f"We recently partnered with {c['name']}" if recent else f"We've partnered with {c['name']}"
-    return f"{start} and drove over {c['views']:,} ad views in a similar project." if c.get("views") else f"{start} in a similar project."
+    if c.get("views"):
+        return f"{start} and drove over {c['views']:,} ad views in a similar project."
+    return f"{start} in a similar project" + (", which performed very well." if c.get("well") else ".")
 
 
 # --- reading the brand -------------------------------------------------------------------

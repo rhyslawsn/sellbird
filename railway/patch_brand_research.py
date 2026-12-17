@@ -374,7 +374,7 @@ async function loadBrandResearch(how) {
     '<label class="form-label" for="br-url">MCP address</label><input class="form-input" id="br-url" placeholder="https://api.example.com/mcp" value="' + escHtml(d.url || '') + '">' +
     '<label class="form-label" for="br-key">Key</label><input class="form-input" id="br-key" type="password" autocomplete="off" placeholder="' + (d.key_set ? 'Saved. Type a new one to replace it' : 'A read-only key for this server') + '">' +
     '<div class="btn-group br-row"><button class="btn btn-primary btn-sm" onclick="brConnect()">Save and test</button></div>';
-  const clients = '<p class="desc">One per line: Name | category | what you did for them. Names can be used in emails. Leave out results: ad views come live from your site, with bots left out.</p>' +
+  const clients = '<p class="desc">One per line: Name | category | what you did for them. Names can be used in emails. Add | performed well to a client whose campaign did. Leave out numbers: ad views come live from your site, with bots left out.</p>' +
     (d.clients_proposed ? '<div class="banner wait">' + icon('alert') + '<div><b>Your agent proposed this list</b><p>Check it, then save it.</p></div></div>' : '') +
     '<textarea class="form-input" id="br-clients" rows="8" placeholder="Example Winery | wine | pairing placement">' + escHtml(d.clients_proposed || d.clients || '') + '</textarea>' +
     '<div class="btn-group br-row"><button class="btn btn-primary btn-sm" onclick="brClients()">Save clients</button>' +

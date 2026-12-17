@@ -734,3 +734,12 @@ def test_finds_photos_nobody_labelled():
     assert labels["Blanc de Blancs"].endswith("/img/blanc.jpg") and labels["Old Vine Riesling"].endswith("_2.png")
     assert asyncio.run(r.photo_of("Cabernet Franc 2023")) == "https://examplewinery.com/img/cf.jpg"
     assert asyncio.run(r.photo_of("Gamay Rosé")) == ""
+
+
+def test_performed_well_is_the_owners_word():
+    rows = br.parse_clients("Hilltop Cellars | wine | reels | performed well\nQuiet Co | wine | reels\nBragging Co | wine | reels | 12K views")
+    assert [br.client_line(r) for r in rows] == [
+        "We've partnered with Hilltop Cellars in a similar project, which performed very well.",
+        "We've partnered with Quiet Co in a similar project.", "We've partnered with Bragging Co in a similar project."]
+    assert br.parse_clients(br.clients_text(rows)) == rows
+    assert "22,000 ad views" in br.client_line({**rows[0], "views": 22000}) and "very well" not in br.client_line({**rows[0], "views": 22000})
