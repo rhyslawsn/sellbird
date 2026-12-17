@@ -717,3 +717,19 @@ def test_reads_shops_drawn_by_script(monkeypatch):
     monkeypatch.setattr(br.Reader, "_render", render)
     r = read_site(lambda q: httpx.Response(200, html=PLAIN.replace("Squarespace", "")) if q.url.path in ("/", "/shop-wines") else httpx.Response(404))
     assert len(opened) == 1 and any("Late Harvest" in s["text"] for s in r.sources) and r.images
+
+
+def test_finds_photos_nobody_labelled():
+    bottle = '<html><head><meta property="og:title" content="Cabernet Franc 2023"><meta property="og:image" content="/img/cf.jpg"></head><body>x</body></html>'
+    page = PLAIN.replace("Squarespace", "").replace("</body>", '<div><img src="data:image/gif;base64,R0" data-src="/img/blanc.jpg"><h3>Blanc de Blancs</h3></div>'
+                         '<p><img src="/img/Old-Vine-Riesling_2.png"></p><a href="/bottle/cabernet-franc">More</a></body>')
+
+    def serve(req):
+        if req.url.path == "/bottle/cabernet-franc":
+            return httpx.Response(200, html=bottle)
+        return httpx.Response(200, html=page) if req.url.path == "/" else httpx.Response(404)
+    r = read_site(serve)
+    labels = {i["label"]: i["url"] for i in r.images}
+    assert labels["Blanc de Blancs"].endswith("/img/blanc.jpg") and labels["Old Vine Riesling"].endswith("_2.png")
+    assert asyncio.run(r.photo_of("Cabernet Franc 2023")) == "https://examplewinery.com/img/cf.jpg"
+    assert asyncio.run(r.photo_of("Gamay Rosé")) == ""

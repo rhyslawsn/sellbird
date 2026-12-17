@@ -29,7 +29,7 @@ import logging
 import os
 import re
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urljoin, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 logger = logging.getLogger("sellbird.brand_research")
 
@@ -43,7 +43,8 @@ PER_CYCLE = 4
 FIRST_MAX_WORDS = 145
 FOLLOW_MAX_WORDS = 55
 CARD_MAX = 90
-VERSION = 3  # raise it when research or the emails change shape: older unsent work is redone
+VERSION = 4  # raise it when research finds more than it did: companies skipped before get another look
+READY_VERSION = 2  # raise it when the emails need more from research: unapproved drafts are redone too
 MIN_CLIENT_VIEWS = 1000
 RECENT_DAYS = 180
 NEWS_MAX_AGE_DAYS = 365
@@ -354,22 +355,25 @@ class Reader:
         self.domain, self.name, self.key, self._transport = domain, name, serper_key, transport
         self.sources: list[dict] = []
         self.images: list[dict] = []
+        self.links: list[tuple] = []  # (address, words) of pages on their site, to look for a product's photo
 
     def add(self, url, title, text, own=True):
         text = _clean(text)[:4000]
         if len(text) >= 40:
             self.sources.append({"n": len(self.sources) + 1, "url": url, "title": _clean(title)[:150], "text": text, "own": own})
 
-    def picture(self, url, label, base=""):
+    def picture(self, url, label, base="") -> str:
+        """Keep a picture. Returns its address, or "" when it can't be used."""
         url = _https(url, base)
         if not url or re.search(r"\.svg(\?|$)|logo|icon|sprite|badge", url, re.I):
-            return
+            return ""
         if re.search(r"cdn\.shopify\.com/|/cdn/shop/", url):
             # Their originals can be many megabytes, too slow to load in a mockup.
             url = re.sub(r"([?&])width=\d+", r"\1", url).rstrip("?&")
             url += ("&" if "?" in url else "?") + "width=1000"
         if len(self.images) < 90 and not any(i["url"] == url for i in self.images):
             self.images.append({"n": len(self.images) + 1, "url": url, "label": _clean(label)[:120]})
+        return url
 
     async def _get(self, client, url):
         from sellbird.collectors.pages_source import _private_host
@@ -449,10 +453,26 @@ class Reader:
             self.picture(share.get("og:image:secure_url") or share.get("og:image", ""), share["og:title"], url)
         for tag in soup(["script", "style", "noscript", "svg"]):
             tag.decompose()
-        for img in soup.find_all("img")[:60]:
-            alt = img.get("alt") or ""
-            if len(alt.strip()) > 3:
-                self.picture(img.get("src") or img.get("data-src") or "", alt, url)
+        for img in soup.find_all("img")[:80]:
+            # Lazy pages keep the real address in a data attribute and a blank picture in src.
+            spots = [img.get(k) or "" for k in ("data-src", "data-lazy-src", "data-original", "data-image", "src")]
+            spots.append((img.get("srcset") or img.get("data-srcset") or "").strip().split(" ")[0])
+            src = next((s for s in spots if s and not s.startswith("data:")), "")
+            label = _clean(img.get("alt") or "")
+            if len(label) <= 3:  # no description: the words around it, else its file name
+                for parent in list(img.parents)[:4]:
+                    near = _clean(parent.get_text(" "))
+                    if near:
+                        label = near if len(near) <= 120 else ""
+                        break
+                label = label or _clean(re.sub(r"[-_+%.\d]+", " ", unquote(urlparse(src).path.rsplit("/", 1)[-1].rsplit(".", 1)[0])))
+            if len(label) > 3:
+                self.picture(src, label, url)
+        host = (urlparse(url).hostname or "").removeprefix("www.")
+        for a in soup.find_all("a", href=True)[:400]:
+            to = urljoin(url, a["href"]).split("#")[0]
+            if (urlparse(to).hostname or "").removeprefix("www.") == host:
+                self.links.append((to, _clean(urlparse(to).path.replace("-", " ").replace("/", " ") + " " + a.get_text(" "))[:200]))
         self.add(url, soup.title.get_text() if soup.title else "", soup.get_text(" "))
         return soup
 
@@ -524,6 +544,37 @@ class Reader:
                 out.append(url)
         return out
 
+    async def photo_of(self, product: str) -> str:
+        """A photo of this product from their own site: its page's share picture, else an image search."""
+        import httpx
+        extra = {"transport": self._transport} if self._transport else {}
+        async with httpx.AsyncClient(timeout=20, follow_redirects=True, headers={"User-Agent": _UA}, **extra) as client:
+            from bs4 import BeautifulSoup
+            for url in list(dict.fromkeys(u for u, words in self.links if _has(product, words)))[:3]:
+                r = await self._get(client, url)
+                if r is None or "html" not in r.headers.get("content-type", "html"):
+                    continue
+                tags = {m.get("property"): m.get("content") or "" for m in BeautifulSoup(r.text, "html.parser").find_all("meta", property=True)}
+                if _has(product, tags.get("og:title", "")):
+                    photo = self.picture(tags.get("og:image:secure_url") or tags.get("og:image", ""), product, str(r.url))
+                    if photo:
+                        return photo
+            if self.key:
+                try:
+                    r = await client.post("https://google.serper.dev/images", json={"q": f"{product} site:{self.domain}", "num": 10},
+                                          headers={"X-API-KEY": self.key})
+                    hits = r.json().get("images") or [] if r.status_code == 200 else []
+                except Exception:
+                    hits = []
+                for hit in hits:
+                    page = (urlparse(str(hit.get("link") or "")).hostname or "").removeprefix("www.")
+                    if page.endswith(self.domain) and _has(product, str(hit.get("title") or "")) and min(
+                            int(hit.get("imageWidth") or 0), int(hit.get("imageHeight") or 0)) >= 250:
+                        photo = self.picture(str(hit.get("imageUrl") or ""), product)
+                        if photo:
+                            return photo
+        return ""
+
     async def _render(self, url):
         try:
             from sellbird.collectors import render
@@ -574,8 +625,9 @@ From the sources below, work out:
   there. Leave out the vintage unless it is the one they sell now. Never a gift card, membership, tour or bundle.
 - bestseller: true only when a source says in words that this product is a best seller or most popular.
 - uses: what the brand or a reviewer says this product goes with or is used in.
-- terms: 2 to 5 short search phrases for dishes or main ingredients it suits, the most specific first
-  (for a pinot noir: "roast chicken", "mushroom risotto", "mushroom"). Base them on "uses" when there is one.
+- terms: 4 to 6 short search phrases for dishes or main ingredients it suits, the most specific first and
+  the last two broad and popular (for a pinot noir: "roast chicken", "mushroom risotto", "mushroom", "salmon",
+  "chicken pasta"). Base them on "uses" when there is one.
 - news: one recent, concrete thing about this brand or this product (an award, a launch, a new stockist).
   Not about another product or a brand they also sell. The date must be written in the source; nothing
   older than a year. null if there is none.
@@ -623,7 +675,7 @@ def check_claims(result: dict, reader) -> dict:
     picture = next((i["url"] for i in reader.images if i["n"] == result.get("picture")), "")
     if product and not picture:
         picture = next((i["url"] for i in reader.images if _has(product["name"], i["label"])), "")
-    terms = [_clean(str(t))[:80] for t in (result.get("terms") or []) if len(_clean(str(t))) >= 2][:5]
+    terms = [_clean(str(t))[:80] for t in (result.get("terms") or []) if len(_clean(str(t))) >= 2][:6]
     best = bool(result.get("bestseller")) and bool(
         re.search(r"best[ -]?sell|most popular|fan favou?rite", " ".join(s["title"] + " " + s["text"] for s in reader.sources), re.I))
     uses = claim(result.get("uses"), "text")
@@ -690,7 +742,7 @@ async def find_pages(site, terms: list[str]) -> list[dict]:
     """Pages that suit, busiest first. Each phrase is also asked on its own: together, a quiet page that
     matches two phrases pushes out a busy one that matches one."""
     found: dict = {}
-    asks = [terms, *([t] for t in terms[:4])] if len(terms) > 1 else [terms]
+    asks = [terms, *([t] for t in terms[:6])] if len(terms) > 1 else [terms]
     for ask in asks:
         data, _ = await site.call("match_recipes", {"terms": ask, "limit": 20})
         if data.get("viewsAvailable") is False and int(_opt("research_min_views") or 0) > 0:
@@ -734,6 +786,8 @@ async def research(brain, state, company, env, site, clients, features=(), reade
         return "skip", "No product could be confirmed from their site.", dossier, ""
     if not facts["terms"]:
         return "skip", "Nothing says what their product goes with.", dossier, ""
+    if need_mockup and not facts["picture"]:
+        facts["picture"] = dossier["picture"] = await reader.photo_of(facts["product"]["name"])
     if need_mockup and not facts["picture"]:
         return "skip", "Their site has no photo of the product to make a mockup with.", dossier, ""
 
@@ -1283,7 +1337,7 @@ async def redo_outdated(state) -> int:
     n = 0
     for r in await _rows(state, "SELECT company_id, status, reason, dossier_json FROM brand_research WHERE status IN ('ready','skip')"):
         d = json.loads(r["dossier_json"] or "{}")
-        old = d.get("v") != VERSION and (r["status"] == "ready" or "product" in d)
+        old = int(d.get("v") or 0) < (READY_VERSION if r["status"] == "ready" else VERSION) and bool(d)
         freed = r["status"] == "skip" and (
             (r["reason"].startswith("No timely reason") and not _opt("research_require_hook"))
             or (r["reason"].startswith("The busiest page") and (d.get("best_views") or 0) >= int(_opt("research_min_views") or 0)))
