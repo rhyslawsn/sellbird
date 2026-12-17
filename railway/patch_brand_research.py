@@ -159,7 +159,8 @@ sub(D, '            "signals": signals.get(p.get("company_id"), {}),\n        }\
         logger.warning(f"Outbox: could not read brand research: {e}")
     return items
 ''')
-sub(D, '@app.get("/api/event-campaigns")\n', '''_BR_OPTIONS = ("research_required", "research_require_hook", "research_per_day", "mockup_share", "research_source_url")
+sub(D, '@app.get("/api/event-campaigns")\n', '''_BR_OPTIONS = ("research_required", "research_require_hook", "research_require_mockup", "research_min_views", "research_per_day",
+               "mockup_share", "research_greeting", "research_sign_off", "research_site_line", "research_source_url")
 
 
 @app.get("/api/brand-research")
@@ -177,10 +178,10 @@ async def brand_research_get():
 
 
 @app.get("/api/brand-research/mockup/{company_id}")
-async def brand_research_mockup(company_id: str):
+async def brand_research_mockup(company_id: str, step: int = 1):
     from fastapi.responses import FileResponse
     from sellbird import brand_research
-    path = brand_research.mockup_path(company_id)
+    path = brand_research.mockup_path(company_id, 2 if step == 2 else 1)
     if not path.is_file():
         return JSONResponse({"success": False, "message": "No mockup for this company."}, status_code=404)
     return FileResponse(path, media_type="image/jpeg")
@@ -294,11 +295,12 @@ function brFacts(r) {
   return '<div class="desk-context br-facts">' +
     row('Product', r.product ? escHtml(r.product.name) + (r.bestseller ? ' (best seller)' : '') + src(r.product) : '') +
     row('Goes with', r.uses ? escHtml(r.uses.text) + src(r.uses) : '') +
-    row('Our page', r.page ? '<a href="' + safeHref(r.page.url) + '" target="_blank" rel="noopener noreferrer">' + escHtml(r.page.title) + '</a>' : '') +
+    row('Our page', r.page ? '<a href="' + safeHref(r.page.url) + '" target="_blank" rel="noopener noreferrer">' + escHtml(r.page.title) + '</a>' + (r.page.views ? ' (' + Number(r.page.views).toLocaleString() + ' visits in 28 days)' : '') : '') +
     row('Why', escHtml(r.why || '')) +
     row('News', r.news ? escHtml((r.news.date ? r.news.date + ': ' : '') + r.news.text) + src(r.news) : '') +
     row('Interest', t.usable ? 'Shown ' + escHtml(String(t.percent)) + '% more on Google in four weeks' : '') +
-    row('Event', r.event ? escHtml(r.event.name + ', ' + r.event.date) : '') +
+    row('Campaign', r.event ? escHtml(r.event.name + ', live ' + r.event.date) : '') +
+    row('Email 2', r.second ? '<a href="' + safeHref(r.second.url) + '" target="_blank" rel="noopener noreferrer">' + escHtml(r.second.title) + '</a>' : '') +
     row('Past client', escHtml(r.client || '')) +
     row('Mockup', escHtml(r.mockup_problem || '')) + '</div>';
 }
@@ -306,9 +308,9 @@ function brDraft(it) {
   const r = it.context && it.context.research;
   if (!r) return '';
   const first = Number(it.step || 1) === 1;
-  const pic = first && r.has_picture ? '<div class="br-pic"><img data-brpic="' + escHtml(r.company_id) + '" alt="Mockup" loading="lazy">' +
-    '<label class="check-line"><input type="checkbox" ' + (r.picture === 'shown' ? 'checked' : '') +
-      ' onchange="brPicture(' + jsq(it.prospect_id) + ', this)"> Show this in the email</label></div>' : '';
+  const pic = r.has_picture && Number(it.step || 1) <= 2 ? '<div class="br-pic"><img data-brpic="' + escHtml(r.company_id) + (first ? '' : '?step=2') + '" alt="Mockup" loading="lazy">' +
+    (!first ? '</div>' : '<label class="check-line"><input type="checkbox" ' + (r.picture === 'shown' ? 'checked' : '') +
+      ' onchange="brPicture(' + jsq(it.prospect_id) + ', this)"> Show this in the email, where it says [mockup]</label></div>') : '';
   if (pic) setTimeout(brPictures, 0);
   return pic + '<details class="br-details"><summary>What this is based on</summary>' + brFacts(r) + '</details>';
 }
@@ -318,7 +320,7 @@ async function brPictures() {
   for (const img of document.querySelectorAll('img[data-brpic]:not([src])')) {
     const id = img.dataset.brpic;
     if (!_brPics[id]) {
-      _brPics[id] = authFetch('/api/brand-research/mockup/' + encodeURIComponent(id))
+      _brPics[id] = authFetch('/api/brand-research/mockup/' + id.split('?').map(encodeURIComponent).join('?').replace('step%3D', 'step='))
         .then(async r => {
           if (!r.ok) return '';
           const blob = await r.blob();
@@ -372,13 +374,14 @@ async function loadBrandResearch(how) {
     '<label class="form-label" for="br-url">MCP address</label><input class="form-input" id="br-url" placeholder="https://api.example.com/mcp" value="' + escHtml(d.url || '') + '">' +
     '<label class="form-label" for="br-key">Key</label><input class="form-input" id="br-key" type="password" autocomplete="off" placeholder="' + (d.key_set ? 'Saved. Type a new one to replace it' : 'A read-only key for this server') + '">' +
     '<div class="btn-group br-row"><button class="btn btn-primary btn-sm" onclick="brConnect()">Save and test</button></div>';
-  const clients = '<p class="desc">One per line: Name | category | what you did for them. Names can be used in emails, so leave out results; they are dropped if you add them.</p>' +
+  const clients = '<p class="desc">One per line: Name | category | what you did for them. Names can be used in emails. Leave out results: ad views come live from your site, with bots left out.</p>' +
     (d.clients_proposed ? '<div class="banner wait">' + icon('alert') + '<div><b>Your agent proposed this list</b><p>Check it, then save it.</p></div></div>' : '') +
     '<textarea class="form-input" id="br-clients" rows="8" placeholder="Example Winery | wine | pairing placement">' + escHtml(d.clients_proposed || d.clients || '') + '</textarea>' +
     '<div class="btn-group br-row"><button class="btn btn-primary btn-sm" onclick="brClients()">Save clients</button>' +
     (d.clients_proposed ? '<button class="btn btn-ghost btn-sm" onclick="brClean(\'ds-clients-body\');brAct({action: \'dismiss_clients\'})">Dismiss</button>' : '') + '</div>';
-  const settings = '<details><summary><b>Settings</b></summary>' + (d.options || []).filter(o => o.type !== 'text').map(o => o.type === 'bool'
+  const settings = '<details><summary><b>Settings</b></summary>' + (d.options || []).filter(o => o.name !== 'research_source_url').map(o => o.type === 'bool'
     ? `<label class="check-line"><input type="checkbox" data-bropt="${escHtml(o.name)}" ${o.value ? 'checked' : ''}> ${escHtml(o.label)}</label><p class="desc" style="margin:0 0 8px 24px">${escHtml(o.help)}</p>`
+    : o.type === 'text' ? `<label class="form-label">${escHtml(o.label)}<input type="text" maxlength="300" class="form-input" data-bropt="${escHtml(o.name)}" value="${escHtml(String(o.value))}" style="display:block"></label><p class="desc" style="margin:2px 0 8px">${escHtml(o.help)}</p>`
     : `<label class="form-label">${escHtml(o.label)}<input type="number" class="form-input" data-bropt="${escHtml(o.name)}" min="${o.min}" max="${o.max}" value="${escHtml(String(o.value))}" style="max-width:120px;display:block"></label><p class="desc" style="margin:2px 0 8px">${escHtml(o.help)}</p>`).join('') +
     '<button class="btn btn-primary btn-sm" onclick="brOptions()">Save settings</button></details>';
   const label = {ready: 'Ready', skip: 'Skipped', retry: 'Will retry', 'new': 'Waiting'};

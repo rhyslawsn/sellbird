@@ -40,9 +40,12 @@ CLIENTS_PROPOSED_KEY = "past_clients_proposed"
 MAX_TRIES = 3
 FRESH_DAYS = 60
 PER_CYCLE = 4
-FIRST_MAX_WORDS = 110
+FIRST_MAX_WORDS = 145
 FOLLOW_MAX_WORDS = 55
 CARD_MAX = 90
+VERSION = 2  # raise it when research or the emails change shape: older unsent work is redone
+MIN_CLIENT_VIEWS = 1000
+RECENT_DAYS = 180
 NEWS_MAX_AGE_DAYS = 365
 MIN_IMPRESSIONS = 500  # below this a rise of 200% is a handful of people
 _UA = "Mozilla/5.0 (compatible; Sellbird/1.0; +https://github.com/rhyslawsn/sellbird)"
@@ -113,9 +116,11 @@ def _mockup_dir():
     return path
 
 
-def mockup_path(company_id: str):
-    """Where a company's picture is saved. The name is a hash, so an id can't be a path."""
-    return _mockup_dir() / (hashlib.sha256(str(company_id).encode()).hexdigest()[:32] + ".jpg")
+def mockup_path(company_id: str, step: int = 1):
+    """Where a company's picture is saved: one for the first email, one for the second. The name is a
+    hash, so an id can't be a path."""
+    key = str(company_id) if step == 1 else f"{company_id}#{step}"
+    return _mockup_dir() / (hashlib.sha256(key.encode()).hexdigest()[:32] + ".jpg")
 
 
 # --- your site, over MCP -----------------------------------------------------------------
@@ -246,7 +251,7 @@ _RESULT_RE = re.compile(r"%|\b(views?|clicks?|impressions?|visits?|sales|revenue
 
 def parse_clients(text: str) -> list[dict]:
     """One client per line: Name | category | what you did for them. A result ("12K views") is
-    dropped: a client's name never goes next to how they performed."""
+    dropped: the only result an email may give is the client's ad views, read live from your site."""
     out = []
     for line in (text or "").splitlines():
         parts = [p.strip() for p in line.split("|")]
@@ -271,8 +276,9 @@ async def get_clients(state) -> list[dict]:
 
 
 async def all_clients(state, site) -> list[dict]:
-    """Your list, plus clients your site knows about. Only names it's sure of; never results."""
-    rows = list(await get_clients(state))
+    """Your list, plus clients your site knows about. Only names it's sure of. Ad views come from the
+    site, where bots are already left out, and never from the list."""
+    rows = [dict(r) for r in await get_clients(state)]
     try:
         data, _ = await site.call("find_similar_clients", {})
     except SourceError as e:
@@ -280,11 +286,33 @@ async def all_clients(state, site) -> list[dict]:
         data = {}
     for c in data.get("clients") or []:
         name = str(c.get("name") or "").strip()
-        if not name or c.get("nameNeedsCheck") or any(name.lower() == r["name"].lower() for r in rows):
+        if not name or c.get("nameNeedsCheck"):
             continue
-        where = " and ".join(str(p).replace("_", " ") for p in (c.get("placements") or [])[:2])
-        rows.append({"name": name[:80], "category": str(c.get("category") or ""), "work": f"{where} placement" if where else ""})
+        row = next((r for r in rows if _same_name(r["name"], name)), None)
+        if row is None:
+            where = " and ".join(str(p).replace("_", " ") for p in (c.get("placements") or [])[:2])
+            row = {"name": name[:80], "category": str(c.get("category") or ""), "work": f"{where} placement" if where else ""}
+            rows.append(row)
+        # The campaign with the most views speaks for a client who ran several.
+        views = c.get("views")
+        if isinstance(views, (int, float)) and views >= MIN_CLIENT_VIEWS:
+            row["views"] = max(int(views), row.get("views") or 0)
+        row["started"] = max(str(c.get("startedOn") or "")[:10], row.get("started") or "")
     return rows
+
+
+def _same_name(a: str, b: str) -> bool:
+    a, b = f" {_norm(a)} ", f" {_norm(b)} "
+    return a.strip() != "" and b.strip() != "" and (a in b or b in a)
+
+
+def client_line(c: dict) -> str:
+    """The sentence about a past client, so nothing about them is left to the model."""
+    if not c:
+        return ""
+    recent = (c.get("started") or "") >= (_now() - timedelta(days=RECENT_DAYS)).date().isoformat()
+    start = f"We recently partnered with {c['name']}" if recent else f"We've partnered with {c['name']}"
+    return f"{start} and drove over {c['views']:,} ad views in a similar project." if c.get("views") else f"{start} in a similar project."
 
 
 # --- reading the brand -------------------------------------------------------------------
@@ -553,12 +581,15 @@ def check_claims(result: dict, reader) -> dict:
             "picture": picture, "terms": terms}
 
 
-async def _ask_page(brain, company, facts, matches, clients) -> dict | None:
+async def _ask_page(brain, company, facts, matches, clients, features=()) -> dict | None:
     from sellbird.untrusted import UNTRUSTED_RULE, fence
     pages = "\n".join(
         f"[{i}] {m.get('title')} ({m.get('restaurant')}): {m.get('description') or ''} "
         f"| matched: {', '.join(m.get('matchedTerms') or [])} | views: {m.get('views')}" for i, m in enumerate(matches))
-    known = "\n".join(f"[{i}] {c['name']} | {c.get('category') or '?'} | {c.get('work') or ''}" for i, c in enumerate(clients))
+    known = "\n".join(f"[{i}] {c['name']} | {c.get('category') or '?'} | {c.get('work') or ''}"
+                      + (f" | {c['views']:,} ad views" if c.get("views") else "") for i, c in enumerate(clients))
+    plans = "\n".join(f"[{i}] {f['name']} | live {f['date']} | for: {f['keywords']} | notes: {f['angle']} | status: {f['status'] or 'planned'}"
+                      for i, f in enumerate(features))
     uses = (facts.get("uses") or {}).get("text") or "(nothing found)"
     prompt = f"""Pick where this product belongs on our site.
 
@@ -568,18 +599,32 @@ What it goes with, from their own sources: {uses}
 Our pages:
 {fence(pages, "our pages")}
 
+Our upcoming features:
+{fence(plans or "(none)", "our calendar")}
+
 Past clients:
 {fence(known or "(none)", "past clients")}
 {UNTRUSTED_RULE}
 
 - page: the number of the page where a cook would truly want this product. The dish has to be a natural
   fit. Among the ones that are, take the one with the most views. null if none is a natural fit.
+- second: another page it suits just as well, with a clearly different dish, or null.
+- dish, second_dish: each dish in 3 to 9 plain words starting with "a" or "an", using only what is written
+  about the page above, the way you'd describe it to a friend ("a seafood linguine with clams and
+  scallops"). No restaurant name, no "copycat".
+- kind: the everyday word for this sort of product, lowercase ("wine", "cider", "hot sauce").
 - why: one short plain reason about the food itself. No claims about the product that aren't above.
-- card: the line shown beside the product on the page, {CARD_MAX} characters at most, plain words, no
-  exclamation mark.
-- client: the number of the past client most like this brand, or null if none is in a similar line.
+- card, second_card: the line shown beside the product on each page, {CARD_MAX} characters at most, plain
+  words, no exclamation mark.
+- feature: the number of an upcoming feature, only when this sort of product is one it is for AND the page
+  you picked would belong in it. If a natural-fit page belongs in a fitting feature, pick that page. When
+  the status says only part of a feature is planned, only that part counts. null when in doubt: a
+  forced link is worse than none.
+- client: the number of the past client most like this brand, or null if none is in a similar line. Among
+  equally similar ones, take one with ad views.
 
-Answer as JSON: {{"page": 0 or null, "why": "", "card": "", "client": 0 or null}}"""
+Answer as JSON: {{"page": 0 or null, "second": 0 or null, "dish": "", "second_dish": "", "kind": "", "why": "",
+"card": "", "second_card": "", "feature": 0 or null, "client": 0 or null}}"""
     result = await brain.think_json(prompt, session_id="sellbird-research", agent="scout", task="brand_match")
     return result if isinstance(result, dict) else None
 
@@ -588,7 +633,39 @@ def _pick(items, index):
     return items[index] if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(items) else None
 
 
-async def research(brain, state, company, env, site, clients, event=None, reader=None) -> tuple[str, str, dict, str]:
+async def find_pages(site, terms: list[str]) -> list[dict]:
+    """Pages that suit, busiest first. Each phrase is also asked on its own: together, a quiet page that
+    matches two phrases pushes out a busy one that matches one."""
+    found: dict = {}
+    asks = [terms, *([t] for t in terms[:4])] if len(terms) > 1 else [terms]
+    for ask in asks:
+        data, _ = await site.call("match_recipes", {"terms": ask, "limit": 20})
+        if data.get("viewsAvailable") is False and int(_opt("research_min_views") or 0) > 0:
+            raise SourceError("match_recipes: page visits can't be read right now")
+        for m in data.get("recipes") or []:
+            kept = found.setdefault(m.get("recipe"), dict(m))
+            kept["matchedTerms"] = sorted({*(kept.get("matchedTerms") or []), *(m.get("matchedTerms") or [])})
+    # A page another brand already sponsors can't be offered, and a mockup needs a photo.
+    open_pages = [m for m in found.values() if m.get("imageUrl") and not m.get("currentPairingSponsors")]
+    return sorted(open_pages, key=lambda m: -(m.get("views") or 0))
+
+
+async def _mockup(site, page: dict, heading: str, card: str, photo: str, path) -> str:
+    username, _, slug = str(page["recipe"]).partition("/")
+    _, image = await site.call("render_placement_mockup", {
+        "username": username, "slug": slug, "heading": heading[:90], "description": card, "productImageUrl": photo}, timeout=120)
+    if not image or image[:3] != b"\xff\xd8\xff" or len(image) >= 1_500_000:
+        raise SourceError("render_placement_mockup: no usable picture came back")
+    path.write_bytes(image)
+    return path.name
+
+
+def _card(raw) -> str:
+    card = _clean(str(raw or "")).replace("!", ".")
+    return card if 0 < len(card) <= CARD_MAX else ""
+
+
+async def research(brain, state, company, env, site, clients, features=(), reader=None) -> tuple[str, str, dict, str]:
     """(status, reason, dossier, mockup file). Status: ready, skip, or retry (nobody's fault)."""
     if reader is None:
         reader = await Reader(company.domain, company.name or "", getattr(env, "serper_api_key", "") or "").read()
@@ -598,30 +675,39 @@ async def research(brain, state, company, env, site, clients, event=None, reader
     if found is None:
         return "retry", "The agent gave no answer.", {}, ""
     facts = check_claims(found, reader)
-    dossier = {"company": company.name, **facts, "sources_read": len(reader.sources)}
+    need_mockup = bool(_opt("research_require_mockup"))
+    dossier = {"v": VERSION, "company": company.name, **facts, "sources_read": len(reader.sources)}
     if not facts["product"]:
         return "skip", "No product could be confirmed from their site.", dossier, ""
     if not facts["terms"]:
         return "skip", "Nothing says what their product goes with.", dossier, ""
+    if need_mockup and not facts["picture"]:
+        return "skip", "Their site has no photo of the product to make a mockup with.", dossier, ""
 
-    data, _ = await site.call("match_recipes", {"terms": facts["terms"], "limit": 20})
-    # A page another brand already sponsors can't be offered, and a mockup needs a photo.
-    matches = [m for m in data.get("recipes") or [] if m.get("imageUrl") and not m.get("currentPairingSponsors")][:15]
-    if not matches:
+    pages = await find_pages(site, facts["terms"])
+    if not pages:
         return "skip", "None of our pages suit their product.", dossier, ""
-    choice = await _ask_page(brain, company, facts, matches, clients)
+    least = int(_opt("research_min_views") or 0)
+    matches = [m for m in pages if (m.get("views") or 0) >= least][:20]
+    if not matches:
+        return "skip", f"The pages that suit their product get under {least} visits a month.", dossier, ""
+    choice = await _ask_page(brain, company, facts, matches, clients, features)
     if choice is None:
         return "retry", "The agent gave no answer.", dossier, ""
     page = _pick(matches, choice.get("page"))
     if page is None:
         return "skip", "None of our pages are a natural fit for their product.", dossier, ""
-    dossier["page"] = {k: page.get(k) for k in ("recipe", "url", "title", "restaurant", "views")}
+    keep = ("recipe", "url", "title", "restaurant", "views")
+    dossier["page"] = {**{k: page.get(k) for k in keep}, "dish": _dish(str(choice.get("dish") or ""))[:120]}
+    dossier["kind"] = _clean(str(choice.get("kind") or "")).lower()[:30]
     dossier["why"] = _clean(str(choice.get("why") or ""))[:240]
-    card = _clean(str(choice.get("card") or "")).replace("!", ".")
-    dossier["card"] = card if 0 < len(card) <= CARD_MAX else ""
+    dossier["card"] = _card(choice.get("card"))
     dossier["client"] = _pick(clients, choice.get("client"))
-    dossier["other_page"] = next((m.get("title") for m in matches if m is not page
-                                  and len(m.get("matchedTerms") or []) >= len(page.get("matchedTerms") or [])), "")
+    feature = _pick(list(features), choice.get("feature"))
+    if feature:
+        dossier["event"] = feature
+    if not dossier["page"]["dish"] or not dossier["kind"] or (need_mockup and not dossier["card"]):
+        return "retry", "The agent's answer was incomplete.", dossier, ""
 
     demand, _ = await site.call("get_recipe_demand", {"recipes": [page["recipe"]]})
     row = next(iter(demand.get("recipes") or []), {})
@@ -631,25 +717,26 @@ async def research(brain, state, company, env, site, clients, event=None, reader
     dossier["trend"] = {"percent": trend.get("changePercent"), "usable": bool(trend.get("usable")) and enough,
                         "reason": trend.get("reason", "") if enough or not trend.get("usable")
                         else f"Too small to mention: shown {shown} times in four weeks."}
-    if event:
-        use = event.get("use") or {}
-        dossier["event"] = {"name": event.get("name", ""), "date": use.get("date", ""), "angle": use.get("angle", "")}
-    if _opt("research_require_hook") and not (dossier["trend"]["usable"] or facts["news"] or dossier.get("event")):
+    if _opt("research_require_hook") and not (dossier["trend"]["usable"] or facts["news"] or feature):
         return "skip", "No timely reason to write: no recent news, rising recipe or upcoming campaign.", dossier, ""
 
     mockup = ""
-    if int(_opt("mockup_share") or 0) > 0 and facts["picture"] and dossier["card"]:
-        username, _, slug = str(page["recipe"]).partition("/")
+    if (need_mockup or int(_opt("mockup_share") or 0) > 0) and facts["picture"] and dossier["card"]:
+        name = facts["product"]["name"]
         try:
-            _, image = await site.call("render_placement_mockup", {
-                "username": username, "slug": slug, "heading": facts["product"]["name"][:90],
-                "description": dossier["card"], "productImageUrl": facts["picture"]}, timeout=120)
-            if image and image[:3] == b"\xff\xd8\xff" and len(image) < 1_500_000:
-                path = mockup_path(company.id)
-                path.write_bytes(image)
-                mockup = path.name
+            mockup = await _mockup(site, page, name, dossier["card"], facts["picture"], mockup_path(company.id))
         except SourceError as e:
-            dossier["mockup_problem"] = str(e)  # the email still works without a picture
+            if need_mockup:
+                raise
+            dossier["mockup_problem"] = str(e)
+        second, card = _pick(matches, choice.get("second")), _card(choice.get("second_card"))
+        dish = _dish(str(choice.get("second_dish") or ""))[:120]
+        if mockup and second and second is not page and card and dish:
+            try:  # the second email's picture; without it that email goes out in words alone
+                await _mockup(site, second, name, card, facts["picture"], mockup_path(company.id, 2))
+                dossier["second"] = {**{k: second.get(k) for k in keep}, "dish": dish}
+            except SourceError as e:
+                logger.info("Brand research: no second mockup for %s: %s", company.domain, e)
     return "ready", "", dossier, mockup
 
 
@@ -684,6 +771,7 @@ async def run(brain, state, config, env) -> dict:
     if not connected():
         return {"waiting": "connect your site under Set up, Data sources"}
     await park_skipped(state)
+    await redo_outdated(state)
     room = min(PER_CYCLE, int(_opt("research_per_day") or 0) - await done_today(state))
     waiting = (await _waiting(state, config))[:max(0, room)]
     counts: dict = {}
@@ -693,6 +781,7 @@ async def run(brain, state, config, env) -> dict:
     try:
         async with Source() as site:
             clients = await all_clients(state, site)
+            features = await event_campaigns.planned_features(state)
             for row in waiting:
                 if brain.paused_reason:
                     break
@@ -700,10 +789,9 @@ async def run(brain, state, config, env) -> dict:
                 if company is None or not company.domain:
                     await _save(state, row["id"], "skip", "No website to research.")
                     continue
-                events = await event_campaigns.prospect_events(state, [row["person"]])
                 try:
                     status, reason, dossier, mockup = await research(
-                        brain, state, company, env, site, clients, event=next(iter(events.values()), None))
+                        brain, state, company, env, site, clients, features)
                 except SourceError as e:
                     status, reason, dossier, mockup = "retry", str(e), {}, ""
                 if status == "retry" and brain.paused_reason:
@@ -766,6 +854,19 @@ async def writable(state, count: int, config=None) -> int:
     return min(count, len(await _ready_people(state, config))) if _opt("research_required") else count
 
 
+MARK = "[mockup]"  # in a draft, on its own line: where the picture goes
+
+
+def greeting_for(prospect) -> str:
+    hello = _opt("research_greeting") or "Hi"
+    named = bool(prospect.first_name) and not prospect.is_company_inbox
+    return f"{hello} {prospect.first_name}," if named else f"{hello},"
+
+
+def _numbers(text: str) -> set:
+    return set(re.findall(r"\d+", re.sub(r"(?<=\d),(?=\d{3})", "", text)))
+
+
 def picture_mode(prospect_id: str, has_picture: bool, provider: str) -> str:
     """'shown' in the email, 'offered' in words, or 'none'. The split is fixed per person."""
     share = int(_opt("mockup_share") or 0)
@@ -776,29 +877,34 @@ def picture_mode(prospect_id: str, has_picture: bool, provider: str) -> str:
 
 
 def _dish(title: str) -> str:
-    return _clean(re.sub(r"\(?\bcopycat\b( recipe)?\)?", "", title or "", flags=re.I))
+    return _clean(re.sub(r"\(?\bcopycats?\b( recipe)?\)?", "", title or "", flags=re.I))
+
+
+def _feature_date(d: dict) -> str:
+    when = datetime.fromisoformat(d["event"]["date"])
+    return f"{when:%B} {when.day}"
 
 
 def _facts_text(d: dict, mode: str) -> str:
-    page, lines = d["page"], []
-    lines.append(f"- Their product: {d['product']['name']}" + (" (their site calls it a best seller)" if d.get("bestseller") else ""))
+    lines = [f"- Their product: {d['product']['name']} (a {d['kind']})" + (" (their site calls it a best seller)" if d.get("bestseller") else "")]
     if d.get("uses"):
-        who = "their own site says" if d["uses"].get("own") else f"a review or listing at {urlparse(d['uses']['url']).hostname} says, not the brand"
+        who = "their own site says" if d["uses"].get("own") else "a review or shop listing says, not the brand"
         lines.append(f"- What it goes with ({who}): {d['uses']['text']}")
-    lines.append(f"- Our recipe: {_dish(page['title'])} (inspired by {page.get('restaurant')})")
+    lines.append(f"- Our recipe: {d['page']['dish']}. Nobody's {d['kind']} is next to it yet.")
     if d.get("why"):
         lines.append(f"- Why they fit: {d['why']}")
-    if d.get("news"):
-        lines.append(f"- Their recent news ({d['news'].get('date')}): {d['news']['text']}")
-    if (d.get("trend") or {}).get("usable"):
-        lines.append(f"- Interest: Google showed this recipe {d['trend']['percent']}% more often over the last four weeks than the four before.")
     if d.get("event"):
-        lines.append(f"- Our upcoming feature: {d['event']['name']}, from {d['event']['date']}")
+        e = d["event"]
+        lines.append(f"- Our upcoming feature, which this recipe is part of: {_dish(e['name'])}. It goes live {_feature_date(d)}.")
+        if e.get("angle"):
+            lines.append(f"- Internal notes on the feature, to understand it, never to repeat: {_dish(e['angle'])}")
+        for s in e.get("searches") or []:
+            lines.append(f"- Searches around it: \"{s['term']}\" was searched {s['count']:,} times {s['when']}" + (f" in {s['where']}" if s["where"] else ""))
     if d.get("client"):
-        lines.append(f"- A past client of ours like them: {d['client']['name']} ({d['client'].get('work') or 'campaign'})")
-    if d.get("other_page"):
-        lines.append(f"- Another recipe of ours it could suit (for a follow-up): {d['other_page']}")
-    lines.append({"shown": "- Picture: a mockup of their product on that recipe page is placed right under the email's last paragraph. It is a concept, not live.",
+        lines.append(f"- A past client, in these exact words: {client_line(d['client'])}")
+    if d.get("second"):
+        lines.append(f"- For email 2, another recipe of ours their product suits: {d['second']['dish']}")
+    lines.append({"shown": "- Picture: a mockup of their product on that recipe page goes where you write [mockup]. It is a concept, not live.",
                   "offered": "- Picture: we have already made a mockup of their product on that recipe page. Offer to send it.",
                   "none": "- Picture: none. Don't mention a mockup."}[mode])
     return "\n".join(lines)
@@ -811,13 +917,15 @@ def _has(name: str, text: str) -> bool:
     return bool(words) and sum(w in hay for w in words) >= max(1, round(len(words) * 0.6))
 
 
-def draft_problems(emails: list[dict], d: dict, facts: str, mode: str, names=()) -> list[str]:
+def draft_problems(emails: list[dict], d: dict, facts: str, mode: str, names=(), greeting: str = "") -> list[str]:
     """What's wrong with a researched sequence, in words the model can act on."""
     from sellbird.email_style import _first_line, _SELF_OPENING_RE, style_problems, words
     from sellbird.gate import pre_send_check
     out = []
-    allowed = set(re.findall(r"\d+", facts))
-    own = [d["product"]["name"], d["page"]["title"], (d.get("client") or {}).get("name", "")]
+    allowed = _numbers(facts)
+    event, client = d.get("event"), d.get("client") or {}
+    own = [d["product"]["name"], d["page"]["title"], client.get("name", "")]
+    terms = [s["term"] for s in (event or {}).get("searches") or []]
     for i, mail in enumerate(emails, 1):
         subject, body = mail["subject"], mail["body"]
         text = subject + "\n" + body
@@ -831,7 +939,7 @@ def draft_problems(emails: list[dict], d: dict, facts: str, mode: str, names=())
             found.append("asks more than one question")
         if words(subject) > 8:
             found.append("has a subject over 8 words")
-        strange = [n for n in re.findall(r"\d+", text) if n not in allowed]
+        strange = sorted(_numbers(text) - allowed)
         if strange:
             found.append(f"uses a number that isn't in the facts ({strange[0]})")
         if re.search(r"https?://|www\.", text):
@@ -842,28 +950,44 @@ def draft_problems(emails: list[dict], d: dict, facts: str, mode: str, names=())
             found.append("suggests the placement is live; it is only a concept")
         if re.search(r"\d+\s?(%|percent)[^.?\n]{0,40}\bsearch(es|ed|ing)?\b|\bsearch(es)?\b[^.?\n]{0,30}\d+\s?(%|percent)", text, re.I):
             found.append("calls the interest figure searches; say Google is showing the recipe more")
-        client = (d.get("client") or {}).get("name", "")
-        if client and any(client.lower() in part.lower() and _RESULT_RE.search(part) and re.search(r"\d", part)
-                          for part in re.split(r"(?<=[.?])\s|\n", body)):
-            found.append("puts a result next to a client's name; say only what we did for them")
-        if re.search(r"[\"\u201c\u201d]|\b(in your( own)? words|your (own )?(tasting )?notes)\b", body, re.I):
+        line = client_line(client)
+        if client and client["name"].lower() in body.lower() and line.lower() not in body.lower():
+            found.append(f"changes the sentence about the past client; use it word for word: {line}")
+        unquoted = re.sub("|".join(f"[\"\u201c]{re.escape(t)}[,.]?[\"\u201d]" for t in terms), "", body, flags=re.I) if terms else body
+        if re.search(r"[\"\u201c\u201d]|\b(in your( own)? words|your (own )?(tasting )?notes)\b", unquoted, re.I):
             found.append("quotes someone; say the idea plainly instead")
         if re.search(r"\bjust (named|won|launched|released|took|picked|earned|announced)\b", text, re.I):
             found.append("says news just happened; give the month or leave out the timing")
-        if re.search(r"\bcopycat\b", text, re.I):
+        if re.search(r"\bcopycats?\b", text, re.I):
             found.append("says copycat")
         if i == 1:
             if not _has(d["product"]["name"], body):
                 found.append("doesn't name their product")
-            if not _has(_dish(d["page"]["title"]), body):
-                found.append("doesn't name our recipe")
+            if not (_has(d["page"]["dish"], body) or _has(_dish(d["page"]["title"]), body)):
+                found.append(f"doesn't name our recipe ({d['page']['dish']})")
+            if client and client["name"].lower() not in body.lower():
+                found.append("leaves out the past client")
+            if event and _feature_date(d) not in body:
+                found.append(f"doesn't say when the feature goes live ({_feature_date(d)})")
+            if event and event.get("searches") and not any(f"{s['count']:,}" in body for s in event["searches"]):
+                found.append("leaves out the search figure")
+            if not event and re.search(r"\b(goes live|coming up|upcoming|we're putting together|campaign)\b", text, re.I):
+                found.append("mentions an upcoming feature; there is none for them")
+            if not body.split("\n\n" + _closing_start(body))[0].rstrip().endswith("?"):
+                found.append("doesn't end on a question")
             if _SELF_OPENING_RE.match(_first_line(body)):
                 found.append('opens with us ("I", "we" or "our"); open with them')
-            pictured = re.search(r"mock ?up|mocked|how it (could|would|might) look|picture", body, re.I)
-            if mode != "none" and not pictured:
+            pictured = re.search(r"mock ?up|mocked", body, re.I)
+            if mode == "offered" and not pictured:
                 found.append("doesn't mention the mockup")
             if mode == "none" and re.search(r"mock ?up|mocked", body, re.I):
                 found.append("mentions a mockup that doesn't exist")
+        marks = body.count(MARK)
+        wanted = 1 if mode == "shown" and (i == 1 or (i == 2 and d.get("second"))) else 0
+        if marks != wanted or (wanted and f"\n\n{MARK}\n\n" not in body):
+            found.append(f"needs {MARK} once, on a line of its own" if wanted else f"has {MARK}, but there is no picture for it")
+        if greeting and body.split("\n")[0].strip() != greeting:
+            found.append(f'has to start with "{greeting}"')
         out += [f"Email {i} {p}" for p in found]
     return out
 
@@ -874,9 +998,22 @@ def _intro(config) -> str:
     return re.split(r"(?<=[.!?])\s", text)[0][:200]
 
 
+def _sign_off() -> str:
+    text = str(_opt("research_sign_off") or "").strip().rstrip(",")
+    return f"{text},\n" if text else ""
+
+
+def _closing_start(body: str) -> str:
+    """Where the sign-off begins: its first line, or the name alone."""
+    first = _sign_off().split("\n")[0]
+    return first if first and f"\n\n{first}" in body else body.rstrip().split("\n")[-1]
+
+
 def _signed(body: str, config) -> str:
     from sellbird.email_style import tidy, with_sign_off
-    return with_sign_off(tidy(body), config.persona.name)
+    first = (config.persona.name or "").strip().split(" ")[0]
+    signed = with_sign_off(tidy(body), config.persona.name)
+    return signed[:-len(first)] + _sign_off() + first if first and signed.endswith(first) else signed
 
 
 async def write_sequence(writer, prospect, length: int) -> list[dict] | None:
@@ -891,20 +1028,34 @@ async def write_sequence(writer, prospect, length: int) -> list[dict] | None:
     has_picture = bool(entry["mockup"]) and mockup_path(prospect.company_id).is_file()
     mode = picture_mode(prospect.id, has_picture, config.channels.email.provider)
     facts = _facts_text(d, mode)
-    ask = {"shown": 'Say the picture below shows how it could look, then ask if it is worth trying.',
-           "offered": "Say you mocked it up, then ask if they want to see it.",
-           "none": "Ask if they want to see how it could look."}[mode]
     first = (config.persona.name or "").split(" ")[0]
     named = bool(prospect.first_name) and not prospect.is_company_inbox
-    greeting = f"Hi {prospect.first_name}," if named else "Hi there,"
+    greeting = greeting_for(prospect)
     to = (f"{prospect.full_name()}, {prospect.title or 'role unknown'} at {prospect.company}" if named
           else f"the general inbox at {prospect.company}; no name is known")
+    kind, product = d["kind"], d["product"]["name"]
+    if d.get("event"):
+        opening = (("Open with the search figure, with the searched words in double quotes. " if d["event"].get("searches") else
+                    "Open with the moment the feature is for. ")
+                   + "Then, in one sentence, that we're putting together recipes for it: say what they are in plain words "
+                     "a cook would use, never the feature's title."
+                   + f"\n  2. One of them is our recipe, and it has no {kind} yet. Then that you think their product would be a lovely match for it")
+        close = f'It goes live {_feature_date(d)}. Then ask if they would like to see {product} in it.'
+    else:
+        opening = (f"The empty spot: there is our recipe on our site, and no {kind} next to it yet. Start with \"There's\"."
+                   "\n  2. That you think their product would be a lovely match for it, with the reason in a few words")
+        close = f"Ask if they would like to see {product} there."
+    picture = {"shown": f", ending in a colon. Then {MARK} alone on its own line.",
+               "offered": ". Say you mocked it up and can send it.", "none": "."}[mode]
     later = "" if length < 2 else (
-        "\n- Email 2 (3 days later), 25 to 45 words: one new thing from the facts you didn't use, then the same simple ask."
-        + ("\n- The last email, 10 to 25 words: leave it with them kindly. No guilt." if length > 2 else ""))
+        "\n- Email 2 (3 days later), 15 to 40 words: "
+        + (f"the same product with our other recipe, in one sentence ending in a colon, then {MARK} alone on its own line, then one short question." if d.get("second") and mode == "shown"
+           else "one more thing about why the product suits the recipe, then one short question.")
+        + ("\n- The last email, 10 to 25 words: ask if there is someone else who looks after this. No guilt." if length > 2 else ""))
+    site_line = _opt("research_site_line") or _intro(config)
     prompt = f"""You are {first} from {config.persona.company}. {_intro(config)}
-You wrote to very few people today, and looked into each one first. Write to this person the way a
-thoughtful colleague would: specific, warm, short. It must not read like a template.
+You looked into this company before writing. Write the way a thoughtful colleague would: specific, warm,
+short. It must not read like a template or a pitch.
 
 To: {to}
 
@@ -912,23 +1063,20 @@ FACTS, everything you may say about them or about your work:
 {fence(facts, "checked facts")}
 {UNTRUSTED_RULE}
 
-Write {length} email{"s" if length > 1 else ""}.
-- Email 1, 55 to 95 words, short paragraphs:
-  1. "{greeting}"
-  2. Their product and our recipe, and why they belong together. Start with them or their product, never
-     with "I", "we" or "our". If the facts say what it goes with, use the idea in your own plain words.
-  3. Why now, if the facts give a reason: their news, the interest, or our upcoming feature. Pick the
-     strongest one only.
-  4. Who you are in a few words ({first} from {config.persona.company}), and the past client by name if there is one. Say only what we did for
-     them, never how it performed.
-  5. {ask}{later}
-- Email 1's subject: 3 to 7 plain words naming their product or the dish, like something a friend would
-  type. Lowercase except names.
-- Never quote anyone, and never say "in your words" or "your notes". Never say news "just" happened; say
-  the month or the award instead. Don't call our recipe a copycat.
-- One question per email. No dashes between words, no exclamation marks, no links, no lists, no flattery,
-  no "free", no "congratulations", no numbers that aren't in the facts.
-- If you use the interest figure, say Google is showing the recipe more. It is not a count of searches.
+Write {length} email{"s" if length > 1 else ""}. Every one starts with "{greeting}" on its own line.
+- Email 1, 70 to 125 words, short paragraphs in this order:
+  1. {opening}{picture}
+  3. Why people come to our site and what that means for this product, in one sentence: they would see it
+     right as they decide what to pour, cook with or buy, whichever is true for a {kind}. Why they come:
+     {site_line}{" Follow it with the sentence about the past client, word for word." if d.get("client") else ""}
+  4. {close}{later}
+- Email 1's subject: 3 to 7 plain words naming their product, like something a friend would type.
+  Lowercase except names. If there is an upcoming feature, the moment belongs in it.
+- Describe our recipe in the plain words the facts use. Never call it a copycat or name the restaurant.
+- Use their product's name the way they would say it, without the vintage or size.
+- Nobody is quoted. Never say "in your words" or "your notes".
+- One question per email, and it ends the email. No dashes between words, no exclamation marks, no links,
+  no lists, no flattery, no "free", no prices or packages, no numbers that aren't in the facts.
 - Never say or suggest their product is already on our site.
 - No sign-off: it is added for you.
 {await writer._feedback_block([prospect.id])}
@@ -953,7 +1101,8 @@ Answer as a JSON array of {length}: [{{"subject": "", "body": ""}}]"""
         for m in emails:
             m["subject"] = m["subject"] or emails[0]["subject"]
             m["body"] = _signed(m["body"], config)
-        problems = draft_problems(emails, d, facts, mode, names=[prospect.company, prospect.first_name, prospect.last_name])
+        problems = draft_problems(emails, d, facts, mode, names=[prospect.company, prospect.first_name, prospect.last_name],
+                                  greeting=greeting)
         if not problems:
             await _exec(writer.state, "INSERT OR REPLACE INTO brand_drafts (prospect_id, company_id, picture, created_at) VALUES (?,?,?,?)",
                         (prospect.id, prospect.company_id, mode, _now().isoformat()))
@@ -979,29 +1128,36 @@ async def campaign_keys(state, prospects) -> dict:
 # --- sending the picture -------------------------------------------------------------------
 
 async def picture_for(state, item: dict) -> dict | None:
-    """The picture that goes with this outbox email: first emails drafted to show one."""
-    if item.get("kind") != "sequence" or int(item.get("step") or 0) != 1:
+    """The picture that goes with this outbox email: where its text says [mockup]."""
+    marked = MARK in str(item.get("body") or "")
+    step = int(item.get("step") or 0)
+    rows = [] if item.get("kind") != "sequence" or step not in (1, 2) else await _rows(
+        state, "SELECT * FROM brand_drafts WHERE prospect_id=? AND picture='shown'", (item.get("prospect_id"),))
+    if not rows or (step == 2 and not marked):
+        if marked:
+            raise ValueError(f"the text still says {MARK}, but no picture is set to go with it")
         return None
-    rows = await _rows(state, "SELECT * FROM brand_drafts WHERE prospect_id=? AND picture='shown'", (item.get("prospect_id"),))
-    if not rows:
-        return None
-    path = mockup_path(rows[0]["company_id"])
+    path = mockup_path(rows[0]["company_id"], step)
     if not path.is_file():
         raise FileNotFoundError("the mockup this email shows is missing")
     entry = (await _status_of(state, [rows[0]["company_id"]])).get(rows[0]["company_id"]) or {}
     d = entry.get("dossier") or {}
-    alt = f"Concept: {(d.get('product') or {}).get('name', 'your product')} on our {(d.get('page') or {}).get('title', 'recipe')} page"
+    page = d.get("second" if step == 2 else "page") or {}
+    alt = f"Concept: {(d.get('product') or {}).get('name', 'your product')} on our {_dish(page.get('title') or 'recipe')} page"
     return {"data": path.read_bytes(), "alt": alt[:200]}
 
 
-MARK = "[[sellbird-picture]]"
-
-
 def with_picture(body: str, sign_off: str, picture: dict, render_html=None) -> tuple[str, str, dict]:
-    """(plain text, HTML with the picture above the sign-off, the attachment Resend needs)."""
+    """(plain text, HTML with the picture where the text says [mockup], the attachment Resend needs).
+    Without that line, as when it was edited out, the picture goes above the sign-off."""
     import html as h
-    cut = body.rfind("\n\n" + sign_off) if sign_off else -1
-    marked = body[:cut] + f"\n\n{MARK}" + body[cut:] if cut >= 0 else body + f"\n\n{MARK}"
+    if MARK in body:
+        before, _, after = body.partition(MARK)
+        marked = before + MARK + after.replace(MARK, "")
+    else:
+        cuts = [body.rfind("\n\n" + end) for end in (_sign_off() + sign_off, sign_off)] if sign_off else []
+        cut = next((c for c in cuts if c >= 0), -1)
+        marked = body[:cut] + f"\n\n{MARK}" + body[cut:] if cut >= 0 else body + f"\n\n{MARK}"
     if render_html is not None:
         page = render_html(marked)
     else:
@@ -1033,14 +1189,15 @@ async def for_outbox(state, items: list[dict]) -> None:
         if not entry or item.get("kind") != "sequence":
             continue
         item.setdefault("context", {})["research"] = {
-            **view(entry), "picture": draft["picture"], "company_id": draft["company_id"], "has_picture": bool(entry["mockup"])}
+            **view(entry), "picture": draft["picture"], "company_id": draft["company_id"],
+            "has_picture": bool(entry["mockup"]) if int(item.get("step") or 1) == 1 else bool(entry["dossier"].get("second"))}
 
 
 def view(entry: dict) -> dict:
     d = entry.get("dossier") or {}
     return {"product": d.get("product"), "bestseller": bool(d.get("bestseller")), "uses": d.get("uses"), "news": d.get("news"),
             "page": d.get("page"), "why": d.get("why", ""), "trend": d.get("trend"), "event": d.get("event"),
-            "client": (d.get("client") or {}).get("name", ""), "mockup_problem": d.get("mockup_problem", "")}
+            "client": client_line(d.get("client") or {}), "second": d.get("second"), "mockup_problem": d.get("mockup_problem", "")}
 
 
 async def set_picture(state, prospect_id: str, on: bool) -> bool:
@@ -1064,6 +1221,18 @@ async def retry(state, company_id: str) -> int:
     await _exec(state, "DELETE FROM brand_drafts WHERE company_id=?", (company_id,))
     await _exec(state, "UPDATE prospects SET status='new' WHERE company_id=? AND status='no_tip'", (company_id,))
     return await _exec(state, "UPDATE brand_research SET status='new', tries=0, reason='' WHERE company_id=?", (company_id,))
+
+
+async def redo_outdated(state) -> int:
+    """Research again what an older version of this prepared and nobody has approved, and the companies
+    it skipped under a rule that is now off."""
+    n = 0
+    for r in await _rows(state, "SELECT company_id, status, reason, dossier_json FROM brand_research WHERE status IN ('ready','skip')"):
+        old = r["status"] == "ready" and json.loads(r["dossier_json"] or "{}").get("v") != VERSION
+        freed = r["status"] == "skip" and r["reason"].startswith("No timely reason") and not _opt("research_require_hook")
+        if old or freed:
+            n += await retry(state, r["company_id"])
+    return n
 
 
 _OLD_DRAFTS = """SELECT o.id, o.prospect_id FROM outbox o JOIN prospects p ON p.id=o.prospect_id

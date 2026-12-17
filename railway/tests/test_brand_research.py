@@ -39,15 +39,21 @@ PRODUCT = {
     "uses": {"text": "roast chicken and mushrooms", "source": 1, "quote": "pairs beautifully with roast chicken and mushrooms"},
     "terms": ["roast chicken", "mushroom"], "picture": 1,
     "news": {"text": "Gold at the Example Wine Awards", "date": NEWS, "source": 1, "quote": "won gold at the Example Wine Awards"}}
-PAGE = {"page": 0, "why": "Earthy pinot suits the mushrooms", "card": "Earthy enough for the mushrooms.", "client": 0}
+PAGE = {"page": 0, "second": 1, "dish": "a mushroom chicken rigatoni", "second_dish": "a creamy mushroom soup", "kind": "wine",
+        "why": "Earthy pinot suits the mushrooms", "card": "Earthy enough for the mushrooms.",
+        "second_card": "A soft red for a creamy soup.", "feature": None, "client": 0}
 EMAILS = [
-    {"subject": "estate pinot noir and mushroom chicken", "body": "Hi Sam,\n\nYour Estate Pinot Noir looks made for our Mushroom Chicken "
-     "Rigatoni. You pair it with roast chicken and mushrooms, and the dish has plenty of both. It took gold at the Example "
-     "Wine Awards too.\n\nI'm Penny from Example Kitchen, a recipe site. We worked with Hilltop Cellars on a pairing placement.\n\n"
-     "The mockup below shows how it could look. Is it worth trying?"},
-    {"subject": "estate pinot noir and mushroom chicken", "body": "Hi Sam,\n\nThe Estate Pinot Noir could sit on our Creamy Mushroom Soup "
-     "page as well, if that suits you better. Want to see it there?"},
-    {"subject": "estate pinot noir and mushroom chicken", "body": "Hi Sam,\n\nI'll leave this with you. The mockup is yours either way."}]
+    {"subject": "a recipe for Estate Pinot Noir", "body": "Ciao Sam,\n\nThere's a mushroom chicken rigatoni on our site, and no wine "
+     "next to it yet. I think Estate Pinot Noir would be a lovely match, earthy enough for the mushrooms:\n\n[mockup]\n\n"
+     "People come to us to cook a restaurant dish at home, so they'd see it right as they're deciding what to pour. "
+     "We've partnered with Hilltop Cellars in a similar project.\n\nWould you like to see Estate Pinot Noir there?"},
+    {"subject": "a recipe for Estate Pinot Noir", "body": "Ciao Sam,\n\nIt would suit a creamy mushroom soup too:\n\n[mockup]\n\nWhich would you pick?"},
+    {"subject": "a recipe for Estate Pinot Noir", "body": "Ciao Sam,\n\nIs there someone else who looks after this?"}]
+CAMPAIGN = {**EMAILS[0], "body": "Ciao Sam,\n\nLast February, \"valentines day dinner\" was searched 135,000 times in the US and Canada. "
+            "We're putting together restaurant dishes people will want to make that night.\n\nOne is a mushroom chicken rigatoni, and it has "
+            "no wine yet. I think Estate Pinot Noir would be a lovely match:\n\n[mockup]\n\nPeople come to us to cook a restaurant dish at "
+            "home, so they'd see it right as they're deciding what to pour. We recently partnered with Hilltop Cellars and drove over 22,000 "
+            "ad views in a similar project.\n\nIt goes live January 24. Would you like to see Estate Pinot Noir in it?"}
 
 
 class Brain:
@@ -76,6 +82,7 @@ class Site:
     shown = 2000
     sponsors: list = []
     fail = ""
+    known: list = []
 
     def __init__(self):
         self.calls = []
@@ -93,12 +100,12 @@ class Site:
         if tool == "match_recipes":
             row = {"recipe": "cafe/mushroom-chicken-rigatoni", "url": "https://example.com/r", "title": "Mushroom Chicken Rigatoni",
                    "restaurant": "Cafe", "description": "", "imageUrl": "https://example.com/i.jpg", "matchedTerms": ["mushroom"],
-                   "views": 10, "currentPairingSponsors": self.sponsors}
+                   "views": 900, "currentPairingSponsors": self.sponsors}
             return {"recipes": [row, {**row, "recipe": "cafe/soup", "title": "Creamy Mushroom Soup"}]}, None
         if tool == "get_recipe_demand":
             return {"recipes": [{"recipe": args["recipes"][0], "search": {"current": {"impressions": self.shown}, "trend": self.trend}}]}, None
         if tool == "find_similar_clients":
-            return {"clients": [{"name": "Unsure Co", "nameNeedsCheck": True}]}, None
+            return {"clients": [{"name": "Unsure Co", "nameNeedsCheck": True}, *self.known]}, None
         return {"alt": "x"}, JPEG
 
 
@@ -109,7 +116,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("SELLBIRD_SOURCE_MCP_URL", "https://example.com/mcp")
     monkeypatch.setenv(br.TOKEN_ENV, "t")
     monkeypatch.setenv("SELLBIRD_MOCKUP_SHARE", "100")
-    for name in ("SELLBIRD_RESEARCH_REQUIRED", "SELLBIRD_RESEARCH_REQUIRE_HOOK"):
+    for name in ("SELLBIRD_RESEARCH_REQUIRED", "SELLBIRD_RESEARCH_REQUIRE_HOOK", "SELLBIRD_RESEARCH_REQUIRE_MOCKUP"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(engine_options, "_saved", {})
     real = br.Reader.__init__
@@ -164,15 +171,15 @@ def test_prospect_to_draft(home, monkeypatch):
         assert await br.writable(state, 3) == 1          # one person per company
         rows = await br._rows(state, "SELECT * FROM outbox") or await write(state, brain)
         assert len(rows) == 1 and rows[0]["step"] == 1 and rows[0]["prospect_id"] == ids[0]
-        assert "Mushroom Chicken Rigatoni" in rows[0]["body"] and rows[0]["body"].endswith("\n\nPenny")
+        assert "mushroom chicken rigatoni" in rows[0]["body"] and rows[0]["body"].endswith("?\n\nAll the best,\nPenny")
         campaign = (await br._rows(state, "SELECT * FROM campaigns"))[0]
         steps = json.loads(campaign["sequence_json"])
         assert json.loads(campaign["prospect_ids_json"]) == [ids[0]] and len(steps) == 3
-        assert "Soup" in steps[1]["body"]                # follow-ups are theirs too
+        assert "soup" in steps[1]["body"]                # follow-ups are theirs too
         assert await br.writable(state, 3) == 0          # colleagues never get the same email
         assert await br._waiting(state) == []
         prompt = next(p for t, p in brain.prompts if t == "researched_email")
-        assert "Hilltop Cellars" in prompt and "40% more often" in prompt
+        assert "Hilltop Cellars" in prompt and "upcoming feature, which" not in prompt
         assert "12K" not in prompt and "Bragging Co" in json.dumps(await br.get_clients(state))
         items = [dict(rows[0])]
         await br.for_outbox(state, items)
@@ -203,6 +210,8 @@ def test_skip_or_wait(home, monkeypatch, change, reason):
 
 
 def test_no_timely_reason_means_no_email(home, monkeypatch):
+    monkeypatch.setenv("SELLBIRD_RESEARCH_REQUIRE_HOOK", "on")
+
     async def go():
         state, _, _ = await setup(home)
         site = Site()
@@ -236,35 +245,178 @@ def test_made_up_claims_are_dropped():
     assert br.check_claims({"product": {"name": "Reserve Perry", "source": 1, "quote": "Reserve Cider is dry and crisp"}}, R)["product"] is None
 
 
-DOSSIER = {"product": {"name": "Estate Pinot Noir 2023"}, "page": {"title": "Mushroom Chicken Rigatoni", "restaurant": "Cafe"},
-           "client": {"name": "Hilltop Cellars", "work": "pairing placement"}, "trend": {"usable": True, "percent": 40}}
+DOSSIER = {"product": {"name": "Estate Pinot Noir 2023"}, "kind": "wine",
+           "page": {"title": "Mushroom Chicken Rigatoni", "restaurant": "Cafe", "dish": "a mushroom chicken rigatoni"},
+           "client": {"name": "Hilltop Cellars", "work": "pairing placement"}}
+EVENT = {"name": "Date Night", "date": "2027-01-24", "angle": "dinners for two",
+         "searches": [{"term": "valentines day dinner", "count": 135000, "when": "last February", "where": "the US and Canada"}]}
+
+
+def campaign_dossier():
+    today = br._now().date().isoformat()
+    return {**DOSSIER, "event": EVENT, "client": {"name": "Hilltop Cellars", "views": 22000, "started": today}}
+
+
+ASK = "Would you like to see Estate Pinot Noir there?"
 
 
 @pytest.mark.parametrize("old,new,why", [
-    ("Is it worth trying?", "Is it worth trying? Hilltop Cellars got 900 clicks.", "isn't in the facts"),
-    ("Is it worth trying?", "Is it worth trying? Hilltop Cellars saw 40 percent more views.", "client's name"),
-    ("Is it worth trying?", "Is it worth trying? Google searches are up 40%.", "searches"),
-    ("Is it worth trying?", "Is it worth trying? See www.example.com", "link"),
-    ("Is it worth trying?", "Is it worth trying? It is our best seller.", "best seller"),
-    ("Is it worth trying?", "Is it worth trying? Congratulations.", "banned phrases"),
-    ("You pair it with", 'In your words, it is for', "quotes someone"),
-    ("It took gold", "It just took gold", "just happened"),
-    ("our Mushroom", "our copycat Mushroom", "copycat"),
-    ("Is it worth trying?", "It is already live on our site.", "live"),
-    ("Mushroom Chicken Rigatoni", "pasta", "our recipe"),
-    ("Estate Pinot Noir", "wine", "their product"),
-    ("The mockup below shows how it could look. ", "", "mention the mockup"),
+    (ASK, "Hilltop Cellars got 900 clicks. " + ASK, "isn't in the facts"),
+    ("in a similar project", "and it went very well", "word for word"),
+    ("We've partnered with Hilltop Cellars in a similar project.", "", "leaves out the past client"),
+    (ASK, "See www.example.com. " + ASK, "link"),
+    (ASK, "It is our best seller. " + ASK, "best seller"),
+    (ASK, "Congratulations. " + ASK, "banned phrases"),
+    (ASK, "In your words, it is bright. " + ASK, "quotes someone"),
+    (ASK, "It just won gold. " + ASK, "just happened"),
+    ("a mushroom", "a copycat mushroom", "copycat"),
+    (ASK, "It is already live on our site. " + ASK, "live"),
+    ("a mushroom chicken rigatoni", "some pasta", "our recipe"),
+    ("Estate Pinot Noir", "it", "their product"),
+    ("\n\n[mockup]", "", "needs [mockup]"),
+    ("\n\n[mockup]", " [mockup]", "line of its own"),
+    ("Ciao Sam,", "Hi Sam,", "has to start with"),
+    (ASK, "Happy to chat further.", "end on a question"),
+    (ASK, "It goes live January 24. " + ASK, "there is none for them"),
 ])
-def test_bad_drafts_are_caught(old, new, why):
-    facts = br._facts_text(DOSSIER, "shown")
-    good = [{"subject": EMAILS[0]["subject"], "body": EMAILS[0]["body"] + "\n\nPenny"}]
-    assert br.draft_problems(good, DOSSIER, facts, "shown") == []
+def test_bad_drafts_are_caught(home, old, new, why):
+    facts = br._facts_text(DOSSIER, "shown") + " 24"
+    good = [{"subject": EMAILS[0]["subject"], "body": br._signed(EMAILS[0]["body"], config())}]
+    assert br.draft_problems(good, DOSSIER, facts, "shown", greeting="Ciao Sam,") == []
     bad = [{**good[0], "body": good[0]["body"].replace(old, new)}]
-    assert any(why in p for p in br.draft_problems(bad, DOSSIER, facts, "shown"))
+    assert any(why in p for p in br.draft_problems(bad, DOSSIER, facts, "shown", greeting="Ciao Sam,"))
+
+
+@pytest.mark.parametrize("old,new,why", [
+    ("", "", None),
+    ("22,000", "125,000", "word for word"),
+    ("135,000", "many", "search figure"),
+    ("January 24", "soon", "goes live (January 24)"),
+])
+def test_the_campaign_version(home, old, new, why):
+    d = campaign_dossier()
+    mail = [{**CAMPAIGN, "body": br._signed(CAMPAIGN["body"].replace(old, new) if old else CAMPAIGN["body"], config())}]
+    problems = br.draft_problems(mail, d, br._facts_text(d, "shown"), "shown", greeting="Ciao Sam,")
+    assert problems == [] if why is None else any(why in p for p in problems)
+
+
+def calendar(status, days=40):
+    when = (br._now() + br.timedelta(days=days)).strftime("%b %d, %Y")
+    last = br._now().year - (br._now().month <= 2)
+    return ("ID,Title,Editorial angle,Search demand,Brand partners & categories,Target publish,Status / source\n"
+            f"W1,Date Night,dinners for two,\"'valentines day dinner' had 49.5K searches in Jan {last} and 135K in Feb {last}.\","
+            f"wine; chocolate,\"{when}\",{status}\n")
+
+
+def test_only_planned_features_are_promised(home, monkeypatch):
+    from sellbird import event_campaigns as ec
+
+    async def go():
+        for status, expected in (("Suggestion; W2 planned", 0), ("", 0), ("Planned (Dec 2)", 1)):
+            state, _, _ = await setup(home)
+            src = await ec.add_source(state, "csv", name="c", csv_text=calendar(status))
+            assert src["error"] == "" and src["events"] == 1
+            found = await ec.planned_features(state)
+            assert len(found) == expected, status
+            (home / "t.db").unlink()
+        assert found[0]["searches"][0]["count"] == 135000 and found[0]["searches"][0]["when"].endswith("February")
+        state, _, _ = await setup(home)
+        await ec.add_source(state, "csv", name="c", csv_text=calendar("Planned", days=3))
+        assert await ec.planned_features(state) == []    # too late to take part in
+        await ec.add_source(state, "csv", name="c", csv_text=calendar("Planned"))
+        monkeypatch.setitem(PAGE, "feature", 0)
+        brain = Brain()
+        await research(state, brain, Site(), monkeypatch)
+        d = json.loads((await br._rows(state, "SELECT * FROM brand_research"))[0]["dossier_json"])
+        assert d["event"]["name"] == "Date Night" and "135,000 times" in br._facts_text(d, "shown")
+        await ec._exec(state, "UPDATE event_sources SET last_read=NULL")
+        assert await ec.planned_features(state) == []    # not read since the status column was added
+        assert await ec.sync(state) == 2 and len(await ec.planned_features(state)) == 1
+    asyncio.run(go())
+
+
+def test_search_figures_are_read_from_the_sheet():
+    from datetime import date
+
+    from sellbird.event_campaigns import searches
+    today = date(2026, 12, 17)
+    got = searches("'super bowl food' had 40.5K Google searches in Jan 2026 and 246K in Feb 2026 (US + Canada). Super Bowl LXI is Sun Feb 14, 2027.", today)
+    assert got == [{"term": "super bowl food", "count": 246000, "where": "the US and Canada", "when": "last February"}]
+    got = searches("'chili recipe' peaked at 1.22M searches in Jan 2026; 'soup recipes' 368K in Jan 2026.", today)
+    assert [g["count"] for g in got] == [1220000, 368000] and got[0]["where"] == ""
+    assert searches("'christmas dinner' had 60.5K searches in Nov 2026 and 246K in Dec 2025.", today)[0]["when"] == "in December 2025"
+    assert searches("Takeout is core intent; no keyword pull yet.", today) == []
+
+
+def test_client_views_come_from_the_site(home):
+    async def go():
+        state, _, _ = await setup(home)
+        site, today = Site(), br._now().date().isoformat()
+        site.known = [{"name": "Hilltop Cellars", "placements": ["pairings"], "startedOn": today, "views": 22000},
+                      {"name": "Hilltop Cellars", "placements": ["header"], "startedOn": "2025-01-01", "views": 9000},
+                      {"name": "Quiet Co", "placements": ["pairings"], "startedOn": "2025-01-01", "views": None}]
+        rows = await br.all_clients(state, site)
+        lines = {r["name"]: br.client_line(r) for r in rows}
+        assert lines["Hilltop Cellars"] == "We recently partnered with Hilltop Cellars and drove over 22,000 ad views in a similar project."
+        assert lines["Quiet Co"] == "We've partnered with Quiet Co in a similar project." and "Unsure Co" not in lines
+        assert "22000" not in json.dumps(await br.get_clients(state))
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("views,fail,status,why", [
+    (30, "", "skip", "under 200 visits"), (900, "render_placement_mockup", "retry", "down")])
+def test_quiet_pages_and_missing_mockups_mean_no_email(home, monkeypatch, views, fail, status, why):
+    class Quiet(Site):
+        async def call(self, tool, args, timeout=60.0):
+            data, image = await super().call(tool, args, timeout)
+            for r in data.get("recipes") or []:
+                r["views"] = views
+            return data, image
+
+    async def go():
+        state, _, _ = await setup(home)
+        site = Quiet()
+        site.fail = fail
+        await research(state, Brain(), site, monkeypatch)
+        row = (await br._rows(state, "SELECT * FROM brand_research"))[0]
+        assert row["status"] == status and why in row["reason"]
+    asyncio.run(go())
+
+
+def test_work_from_an_older_version_is_redone(home, monkeypatch):
+    async def go():
+        state, cid, ids = await setup(home)
+        await research(state, Brain(), Site(), monkeypatch)
+        [old] = await write(state, Brain())
+        assert await br.redo_outdated(state) == 0
+        await br._exec(state, "UPDATE brand_research SET dossier_json=json_remove(dossier_json,'$.v')")
+        assert await research(state, Brain(), Site(), monkeypatch) == {"ready": 1}
+        assert (await state.get_prospect(ids[0])).status == "new" and await br._ready_people(state) == [ids[0]]
+        assert (await br._rows(state, "SELECT status FROM outbox WHERE id=?", (old["id"],)))[0]["status"] == "rejected"
+        await state.approve_outbox((await write(state, Brain()))[0]["id"])
+        await br._exec(state, "UPDATE brand_research SET dossier_json=json_remove(dossier_json,'$.v')")
+        assert await br.redo_outdated(state) == 0        # approved by the owner: left alone
+    asyncio.run(go())
+
+
+def test_the_second_email_has_its_own_picture(home, monkeypatch):
+    async def go():
+        state, cid, ids = await setup(home)
+        await research(state, Brain(), Site(), monkeypatch)
+        await write(state, Brain())
+        item = {"kind": "sequence", "prospect_id": ids[0], "step": 2, "body": "a\n\n[mockup]\n\nb"}
+        br.mockup_path(cid, 2).write_bytes(JPEG + b"2")
+        got = await br.picture_for(state, item)
+        assert got["data"].endswith(b"2") and "Soup" in got["alt"]
+        assert await br.picture_for(state, {**item, "step": 3, "body": "bye"}) is None
+        await br.set_picture(state, ids[0], False)
+        with pytest.raises(ValueError):
+            await br.picture_for(state, item)
+    asyncio.run(go())
 
 
 def test_one_rewrite_then_dropped(home, monkeypatch):
-    bad = [{**EMAILS[0], "body": EMAILS[0]["body"] + " We had 9000 readers."}, *EMAILS[1:]]
+    bad = [{**EMAILS[0], "body": EMAILS[0]["body"].replace("Would you", "We had 9000 readers. Would you")}, *EMAILS[1:]]
 
     async def go(answers):
         state, _, _ = await setup(home)
@@ -308,12 +460,15 @@ def test_resend_gets_the_picture_inline(home):
         p = ResendProvider(config(), None, api_key="k", transport=httpx.MockTransport(post), seen_path=home / "s.json")
         token = br.INLINE.set({"data": JPEG, "alt": 'Concept: "Pinot" on our page', "sign_off": "Penny"})
         try:
-            assert (await p.send_email("a@b.com", "s", "Hi Sam,\n\nSee <below>.\n\nPenny\n\n1 Main St")).ok
+            assert (await p.send_email("a@b.com", "s", "Ciao Sam,\n\nSee <below>:\n\n[mockup]\n\nOK?\n\nAll the best,\nPenny\n\n1 Main St")).ok
         finally:
             br.INLINE.reset(token)
         html = sent["html"]
-        assert html.index("&lt;below&gt;") < html.index('src="cid:mockup"') < html.index("Penny") < html.index("1 Main St")
+        assert html.index("&lt;below&gt;") < html.index('src="cid:mockup"') < html.index("OK?") < html.index("Penny") < html.index("1 Main St")
         assert sent["attachments"][0]["content_id"] == "mockup" and "[Picture: Concept" in sent["text"]
+        assert "[mockup]" not in html + sent["text"]
+        text, page, _ = br.with_picture("Ciao,\n\nOK?\n\nAll the best,\nPenny\n\n1 Main St", "Penny", {"data": JPEG, "alt": "x"})
+        assert text.index("OK?") < text.index("[Picture") < text.index("All the best")
         sent.clear()
         await p.send_email("a@b.com", "s", "Plain")
         assert "attachments" not in sent and "html" not in sent
@@ -433,6 +588,8 @@ def test_other_peoples_pages_and_undated_news_dont_count():
 
 
 def test_small_numbers_are_no_trend(home, monkeypatch):
+    monkeypatch.setenv("SELLBIRD_RESEARCH_REQUIRE_HOOK", "on")
+
     async def go():
         state, _, _ = await setup(home)
         site = Site()
@@ -505,3 +662,19 @@ def test_nobody_is_added_when_the_fit_check_cant_run(home, monkeypatch):
         assert "newbrand.com" not in (await scout._fit_cache())["domains"]
         assert (await scout._fit_check("gmail.com"))[0] is False
     asyncio.run(go())
+
+
+def test_the_engine_sees_the_provider_saved_in_the_dashboard(home, monkeypatch):
+    """The dashboard saves SELLBIRD_EMAIL_PROVIDER to .env; the engine has to load that first."""
+    import sellbird.main as main
+    (home / ".env").write_text("SELLBIRD_EMAIL_PROVIDER=resend\n")
+    monkeypatch.setenv("SELLBIRD_EMAIL_PROVIDER", "x")   # so the value load_env sets is undone afterwards
+    monkeypatch.delenv("SELLBIRD_EMAIL_PROVIDER")
+    seen = []
+
+    def stop():
+        seen.append(load_config().channels.email.provider)
+        raise RuntimeError("enough")
+    monkeypatch.setattr(main, "load_config", stop)
+    asyncio.run(main.heartbeat())
+    assert seen == ["resend"]

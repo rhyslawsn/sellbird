@@ -264,7 +264,7 @@ async function loadEventCampaigns(how) {
       <td>${escHtml(e.date || e.raw_date || '?')}</td>
       <td>${e.starts ? escHtml(e.starts) : (e.waiting_for_agent ? 'agent deciding' : '?')}<div class="hint">${e.lead_days != null ? e.lead_days + ' days, ' + escHtml(e.lead_by) : ''}</div></td>
       <td>${escHtml(e.keywords || (e.waiting_for_agent ? 'agent deciding' : '?'))}<div class="hint">${escHtml(e.keywords_by === 'sheet' ? 'from sheet' : 'agent')}</div></td>
-      <td>${escHtml(stageLabel[e.stage] || e.stage)}</td>
+      <td>${escHtml(stageLabel[e.stage] || e.stage)}<div class="hint">${e.confirmed ? 'Planned: emails may mention it' : 'Not planned yet: emails never mention it'}</div></td>
       <td>${e.people} people, ${e.companies} cos${e.campaigns ? ', ' + e.campaigns + ' campaign' + (e.campaigns > 1 ? 's' : '') : ''}</td>
       <td style="white-space:nowrap"><label class="sb-switch" title="On or off"><input type="checkbox" ${e.enabled ? 'checked' : ''} onchange="evEnable(${jsq(e.id)}, this.checked)"><span class="sb-slider"></span></label>
         <button class="btn btn-ghost btn-sm" onclick="evAddPerson(${jsq(e.id)}, this)">Add person</button></td></tr>`;

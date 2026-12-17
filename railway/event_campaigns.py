@@ -26,15 +26,19 @@ from datetime import date, datetime, timedelta, timezone
 
 logger = logging.getLogger("sellbird.event_campaigns")
 
-FIELDS = ("event", "date", "starts", "keywords", "lead_days", "angle")
+FIELDS = ("event", "date", "starts", "keywords", "lead_days", "angle", "demand", "status")
 FIELD_LABELS = {"event": "Event", "date": "Date", "starts": "Outreach starts (date)",
-                "keywords": "Industries / keywords", "lead_days": "Lead time (days)", "angle": "Angle or notes"}
+                "keywords": "Industries / keywords", "lead_days": "Lead time (days)", "angle": "Angle or notes",
+                "demand": "Search demand", "status": "Status (planned or not)"}
 # Fields are matched in this order, each by its patterns in priority order, so a sheet with
 # both "Feature window" and "Feature publish dates" gets the window as the event's date.
 _HEADER_HINTS = (
     ("starts", (r"outreach (opens|starts?|begins?)", r"(start|begin) outreach|outreach date|pitch by|contact by")),
     ("lead_days", (r"lead[ -]?time|days? before", r"\blead\b|\bnotice\b|\badvance\b")),
-    ("date", (r"^(event )?date$", r"\bwindow\b", r"\bdates?\b", r"\bwhen\b|\bday of\b")),
+    ("date", (r"^(event )?date$", r"\bwindow\b", r"\bdates?\b", r"\bwhen\b|\bday of\b",
+              r"\bpublish|\bgoes live\b|\blaunch")),
+    ("demand", (r"search (demand|volume)", r"\bdemand\b")),
+    ("status", (r"^status\b", r"\bstatus\b|\bconfirmed\b")),
     ("keywords", (r"industr|keyword", r"sponsor\w* categor", r"categor|sector|audience|target|niche|\btags?\b")),
     ("event", (r"\bevents?\b", r"hero feature|\bfeature\b|campaign", r"\btitle\b|\bname\b",
                r"holiday|occasion|moment", r"\bmonth\b")),
@@ -76,11 +80,13 @@ async def _ensure(db) -> None:
     await db.execute("""CREATE TABLE IF NOT EXISTS event_prospects (
         event_id TEXT, prospect_id TEXT, company_id TEXT DEFAULT '', manual INTEGER DEFAULT 0,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (event_id, prospect_id))""")
-    for col in ("raw_starts", "starts"):  # tables made before outreach-start dates existed
+    for col in ("raw_starts", "starts", "demand", "status"):  # columns added since the first version
         try:
             await db.execute(f"ALTER TABLE event_items ADD COLUMN {col} TEXT DEFAULT ''")
         except Exception:
-            pass
+            continue
+        # Read every sheet again: until then nobody knows which events are planned.
+        await db.execute("UPDATE event_sources SET last_read=NULL")
 
 
 async def _rows(state, sql, params=()):
@@ -259,8 +265,13 @@ def rows_to_events(headers, rows, mapping, year: int | None = None) -> list[dict
               "angle": _cell(row, mapping.get("angle"))[:800]}
         if re.match(r"(?i)^(now|asap|immediately|today)\b", raw_starts):
             ev["starts"] = "now"  # stays "start now", not the day it was read
+        row_hash = hashlib.sha1(json.dumps(ev, sort_keys=True).encode()).hexdigest()[:16]
+        ev["demand"] = _cell(row, mapping.get("demand"))[:600]
+        if ev["demand"] and isinstance(mapping.get("demand"), int):  # the heading often says where: "(Google, US + Canada)"
+            ev["demand"] += f" [{headers[mapping['demand']]}]"
+        ev["status"] = _cell(row, mapping.get("status"))[:200]
         ev["row_key"] = re.sub(r"\W+", " ", name.lower()).strip() + "|" + (ev["date"] or raw_date.lower())
-        ev["row_hash"] = hashlib.sha1(json.dumps(ev, sort_keys=True).encode()).hexdigest()[:16]
+        ev["row_hash"] = row_hash  # the agent's part depends on the fields above, not on demand or status
         out.append(ev)
     return out
 
@@ -321,6 +332,9 @@ async def read_source(state, sid: str, brain=None) -> dict:
                 found = await brain_mapping(brain, headers, body)
                 if "event" in found:
                     mapping, by = found, "agent"
+        for field, col in guess_mapping(headers).items():  # columns you chose before these fields existed
+            if field in ("demand", "status") and field not in mapping and col not in mapping.values():
+                mapping[field] = col
         error = "" if ("event" in mapping and "date" in mapping) else \
             "Couldn't tell which columns hold the event and its date. Choose them below."
         events = rows_to_events(headers, body, mapping, year) if not error else []
@@ -343,14 +357,15 @@ async def _store_events(state, sid, events) -> None:
         for e in events:
             await db.execute(
                 "INSERT INTO event_items (id, source_id, row_key, present, name, raw_date, date, keywords, lead_days, "
-                "angle, row_hash, updated_at, raw_starts, starts) VALUES (?,?,?,1,?,?,?,?,?,?,?,?,?,?) "
+                "angle, row_hash, updated_at, raw_starts, starts, demand, status) VALUES (?,?,?,1,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(source_id, row_key) DO UPDATE SET present=1, name=excluded.name, raw_date=excluded.raw_date, "
                 "date=CASE WHEN excluded.date != '' THEN excluded.date ELSE event_items.date END, "
                 "keywords=excluded.keywords, lead_days=excluded.lead_days, angle=excluded.angle, "
                 "row_hash=excluded.row_hash, updated_at=excluded.updated_at, raw_starts=excluded.raw_starts, "
-                "starts=excluded.starts",
+                "starts=excluded.starts, demand=excluded.demand, status=excluded.status",
                 (_id(), sid, e["row_key"], e["name"], e["raw_date"], e["date"], e["keywords"], e["lead_days"],
-                 e["angle"], e["row_hash"], _now().isoformat(), e["raw_starts"], e["starts"]))
+                 e["angle"], e["row_hash"], _now().isoformat(), e["raw_starts"], e["starts"],
+                 e["demand"], e["status"]))
         await db.commit()
     logger.info(f"Event campaigns: {len(keys)} event(s) from source {sid}")
 
@@ -358,7 +373,8 @@ async def _store_events(state, sid, events) -> None:
 async def sync(state, brain=None, force: bool = False) -> int:
     """Re-read every source, at most once every 20 hours unless forced."""
     last = await state.get_setting(SYNC_KEY, "")
-    if not force and last:
+    unread = await _rows(state, "SELECT 1 FROM event_sources WHERE last_read IS NULL")
+    if not force and last and not unread:
         try:
             if _now() - datetime.fromisoformat(last) < SYNC_EVERY:
                 return 0
@@ -590,13 +606,74 @@ async def prospect_events(state, prospect_ids) -> dict:
     if not ids:
         return {}
     marks = ",".join("?" * len(ids))
-    rows = await _rows(state, f"""SELECT ep.prospect_id, e.* FROM event_prospects ep JOIN event_items e
-        ON e.id=ep.event_id WHERE ep.prospect_id IN ({marks}) AND e.enabled=1""", ids)
+    rows = await _rows(state, f"""SELECT ep.prospect_id, e.*, s.mapping_json, s.last_read, s.error AS source_error
+        FROM event_prospects ep JOIN event_items e ON e.id=ep.event_id LEFT JOIN event_sources s ON s.id=e.source_id WHERE ep.prospect_id IN ({marks}) AND e.enabled=1""", ids)
     return {r["prospect_id"]: {**r, "use": resolved(r)} for r in rows}
 
 
+def confirmed(ev: dict) -> bool:
+    """May an email promise this event? With a status column, only when it starts with planned (or
+    confirmed, booked, approved, live). A suggestion is never promised to a brand. Without such a
+    column every event counts."""
+    if ev.get("last_read") is None or ev.get("source_error"):
+        return False  # the sheet hasn't been read since status was added, or can't be now
+    if "status" not in json.loads(ev.get("mapping_json") or "{}"):
+        return True
+    return bool(re.match(r"\s*(planned|confirmed|booked|approved|live|yes)\b", ev.get("status") or "", re.I))
+
+
+_WITH_SOURCE = """SELECT e.*, s.mapping_json, s.last_read, s.error AS source_error
+    FROM event_items e JOIN event_sources s ON s.id=e.source_id"""
+
+
+async def planned_features(state, soonest: int = 10, latest: int = 150) -> list[dict]:
+    """Confirmed events that go live soon enough to pitch and late enough to still take part in."""
+    today = _now().date()
+    out = []
+    for ev in await _rows(state, _WITH_SOURCE + " WHERE e.present=1 AND e.enabled=1 ORDER BY e.date"):
+        if not confirmed(ev) or not ev.get("date"):
+            continue
+        use = resolved(ev)
+        try:
+            days = (date.fromisoformat(use["date"]) - today).days
+        except ValueError:
+            continue
+        if soonest <= days <= latest:
+            out.append({"name": ev["name"], "date": use["date"], "keywords": use["keywords"], "angle": use["angle"],
+                        "status": ev["status"], "searches": searches(ev["demand"], today)})
+    return out
+
+
+_SEARCHES_RE = re.compile(rf"([\d][\d.,]*)\s?([KM])?\b(?:\s+[A-Za-z]+){{0,3}}?\s+in\s+{_MON}\.?(?:\s+(?:and|to)\s+{_MON}\.?)?\s+(20\d\d)", re.I)
+
+
+def searches(text: str, today: date | None = None) -> list[dict]:
+    """"'easter dinner' had 74K searches in Mar 2026 and 90.5K in Apr 2026" -> its biggest month from
+    the last year: {term, count, when, where}. Anything written less clearly is left out."""
+    today = today or _now().date()
+    where = "the US and Canada" if re.search(r"US\s*(\+|and|&)\s*Canada", text or "", re.I) else ""
+    marks = list(re.finditer(r"(?<!\w)['\"\u2018\u201c]([a-z0-9][^'\"\u2018\u2019\u201c\u201d]{2,60})['\"\u2019\u201d]", text or "", re.I))
+    out = []
+    for i, m in enumerate(marks):
+        part = text[m.end():marks[i + 1].start() if i + 1 < len(marks) else len(text)]
+        best = None
+        for number, unit, month, _, year in _SEARCHES_RE.findall(part):
+            try:
+                count = round(float(number.replace(",", "").rstrip(".")) * {"k": 1_000, "m": 1_000_000}.get(unit.lower(), 1))
+            except ValueError:
+                continue
+            at = date(int(year), [x[:3] for x in _MONTHS].index(month[:3].lower()) + 1, 1)
+            ago = (today.year - at.year) * 12 + today.month - at.month
+            if count >= 1000 and 0 < ago <= 12 and (best is None or count > best["count"]):
+                best = {"term": m.group(1).strip(), "count": count, "where": where,
+                        "when": f"last {_MONTHS[at.month - 1].capitalize()}" if ago < 12 else f"in {at:%B %Y}"}
+        if best:
+            out.append(best)
+    return out
+
+
 def writer_block(ev: dict) -> str:
-    if not ev or not _opt("events_email_angle"):
+    if not ev or not _opt("events_email_angle") or not confirmed(ev):
         return ""
     from sellbird.untrusted import fence
     u = ev.get("use") or resolved(ev)
@@ -656,7 +733,9 @@ async def overview(state) -> dict:
         state, "SELECT event_id, count(*) AS people, count(DISTINCT company_id) AS companies, sum(manual) AS manual "
                "FROM event_prospects GROUP BY event_id")}
     events = []
-    for ev in await _rows(state, "SELECT * FROM event_items WHERE present=1 ORDER BY CASE WHEN date='' THEN 1 ELSE 0 END, date"):
+    for ev in await _rows(state, "SELECT e.*, s.mapping_json, s.last_read, s.error AS source_error "
+                                "FROM event_items e LEFT JOIN event_sources s ON s.id=e.source_id WHERE e.present=1 "
+                                "ORDER BY CASE WHEN e.date='' THEN 1 ELSE 0 END, e.date"):
         u = resolved(ev)
         try:
             when = date.fromisoformat(u["date"])
@@ -671,7 +750,7 @@ async def overview(state) -> dict:
         events.append({"id": ev["id"], "name": ev["name"], "date": u["date"], "raw_date": ev["raw_date"],
                        "keywords": u["keywords"], "keywords_by": u["keywords_by"], "lead_days": u["lead_days"],
                        "lead_by": u["lead_by"], "starts": starts, "angle": u["angle"], "reach": u["reach"],
-                       "stage": stage, "enabled": bool(ev["enabled"]), "waiting_for_agent": ev["ai_hash"] != ev["row_hash"],
+                       "stage": stage, "confirmed": confirmed(ev), "enabled": bool(ev["enabled"]), "waiting_for_agent": ev["ai_hash"] != ev["row_hash"],
                        "people": c.get("people", 0), "companies": c.get("companies", 0),
                        "campaigns": len(json.loads(ev["campaign_ids_json"] or "[]")),
                        "ideas": json.loads(ev["ideas_json"] or "[]") if ev["ideas_json"] else []})

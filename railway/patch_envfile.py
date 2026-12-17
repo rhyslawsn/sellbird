@@ -22,4 +22,13 @@ new = ('    """Load environment variables from .env file."""\n'
 if s.count(old) != 1:
     sys.exit(f"patch failed: got {s.count(old)} matches")
 p.write_text(s.replace(old, new), encoding="utf-8")
+
+# The engine read its config before .env was loaded, so "send with Resend", saved in the dashboard
+# as SELLBIRD_EMAIL_PROVIDER, never reached it: it ran as Gmail while the dashboard said Resend.
+m = Path(sys.argv[1]) / "sellbird/main.py"
+s = m.read_text(encoding="utf-8")
+old = '    logger.info("Sellbird is online.")\n    logger.info("=" * 60)\n\n    try:\n        config = load_config()\n'
+if s.count(old) != 1:
+    sys.exit(f"patch failed (main.py): got {s.count(old)} matches")
+m.write_text(s.replace(old, old.replace("    try:\n", "    load_env()\n    try:\n")), encoding="utf-8")
 print("patched")

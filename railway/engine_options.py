@@ -88,17 +88,42 @@ OPTIONS: dict[str, dict] = {
         "help": "Sellbird finds each company's best product and a page of yours it suits before writing. No fit, no email. Off: the Writer goes back to ordinary first emails.",
     },
     "research_require_hook": {
-        "type": "bool", "default": True, "env": "SELLBIRD_RESEARCH_REQUIRE_HOOK",
+        "type": "bool", "default": False, "env": "SELLBIRD_RESEARCH_REQUIRE_HOOK",
         "label": "Needs a timely reason",
-        "help": "Also skip a company unless there is recent news about them, a recipe getting more interest, or an upcoming event campaign they fit.",
+        "help": "The empty spot on a recipe they suit is reason enough to write. On: also skip a company unless there is recent news about them, a recipe getting more interest, or an upcoming event campaign they fit.",
     },
     "research_per_day": {
         "type": "int", "default": 40, "min": 0, "max": 500, "env": "SELLBIRD_RESEARCH_PER_DAY",
         "label": "Companies to research per day",
         "help": "Each takes about two Claude calls, plus one or two to write the emails. Raise Claude calls per day (Engine options) along with it.",
     },
+    "research_require_mockup": {
+        "type": "bool", "default": True, "env": "SELLBIRD_RESEARCH_REQUIRE_MOCKUP",
+        "label": "No mockup, no email",
+        "help": "Only write to a company once there is a picture of their product on your page.",
+    },
+    "research_min_views": {
+        "type": "int", "default": 200, "min": 0, "max": 100000, "env": "SELLBIRD_RESEARCH_MIN_VIEWS",
+        "label": "Least visits a page needs (last 28 days)",
+        "help": "Quieter pages are never offered to a brand. 0 allows any page.",
+    },
+    "research_greeting": {
+        "type": "text", "default": "Ciao", "env": "SELLBIRD_RESEARCH_GREETING",
+        "label": "Greeting",
+        "help": "Comes before their first name in every researched email.",
+    },
+    "research_sign_off": {
+        "type": "text", "default": "All the best", "env": "SELLBIRD_RESEARCH_SIGN_OFF",
+        "label": "Sign-off",
+        "help": "Goes above your name.",
+    },
+    "research_site_line": {
+        "type": "text", "default": "", "env": "SELLBIRD_RESEARCH_SITE_LINE",
+        "label": "Why people come to your site",
+        "help": "One short sentence. Each email says what it means for that brand's product. Blank: taken from your product description.",
+    },
     "mockup_share": {
-        "type": "int", "default": 50, "min": 0, "max": 100, "env": "SELLBIRD_MOCKUP_SHARE",
+        "type": "int", "default": 100, "min": 0, "max": 100, "env": "SELLBIRD_MOCKUP_SHARE",
         "label": "First emails that show the mockup (%)",
         "help": "The rest offer to send it, so you can compare replies. 0 makes no mockups. Pictures in the email need Resend.",
     },
