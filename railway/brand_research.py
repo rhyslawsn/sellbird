@@ -43,8 +43,9 @@ PER_CYCLE = 4
 FIRST_MAX_WORDS = 145
 FOLLOW_MAX_WORDS = 55
 CARD_MAX = 90
-VERSION = 4  # raise it when research finds more than it did: companies skipped before get another look
-READY_VERSION = 2  # raise it when the emails need more from research: unapproved drafts are redone too
+VERSION = 5  # stamped on every piece of research
+SKIP_VERSION = 4  # raise it when research finds more than it did: companies skipped before get another look
+READY_VERSION = 5  # raise it when the emails need more from research: unapproved drafts are redone too
 MIN_CLIENT_VIEWS = 1000
 RECENT_DAYS = 180
 NEWS_MAX_AGE_DAYS = 365
@@ -1073,6 +1074,8 @@ def draft_problems(emails: list[dict], d: dict, facts: str, mode: str, names=(),
                 found.append("doesn't name their product")
             if not (_has(d["page"]["dish"], body) or _has(_dish(d["page"]["title"]), body)):
                 found.append(f"doesn't name our recipe ({d['page']['dish']})")
+            if re.search(r"\b(I'm|I am|my name is) [A-Z]\w+", body) or re.search(r"\b(recipe )?(web)?site and (a )?(weekly|dinner|newsletter)", body, re.I):
+                found.append("introduces you or describes the company; say why people come instead")
             if client and client["name"].lower() not in body.lower():
                 found.append("leaves out the past client")
             if event and _feature_date(d) not in body:
@@ -1160,7 +1163,8 @@ async def write_sequence(writer, prospect, length: int) -> list[dict] | None:
         + (f"the same product with our other recipe, in one sentence ending in a colon, then {MARK} alone on its own line, then one short question." if d.get("second") and mode == "shown"
            else "one more thing about why the product suits the recipe, then one short question.")
         + ("\n- The last email, 10 to 25 words: ask if there is someone else who looks after this. No guilt." if length > 2 else ""))
-    site_line = _opt("research_site_line") or _intro(config)
+    site_line = _opt("research_site_line") or (
+        _intro(config) + (" Our recipes let them recreate a restaurant's dish at home." if d["page"].get("restaurant") else ""))
     prompt = f"""You are {first} from {config.persona.company}. {_intro(config)}
 You looked into this company before writing. Write the way a thoughtful colleague would: specific, warm,
 short. It must not read like a template or a pitch.
@@ -1174,9 +1178,10 @@ FACTS, everything you may say about them or about your work:
 Write {length} email{"s" if length > 1 else ""}. Every one starts with "{greeting}" on its own line.
 - Email 1, 70 to 125 words, short paragraphs in this order:
   1. {opening}{picture}
-  3. Why people come to our site and what that means for this product, in one sentence: they would see it
-     right as they decide what to pour, cook with or buy, whichever is true for a {kind}. Why they come:
-     {site_line}{" Follow it with the sentence about the past client, word for word." if d.get("client") else ""}
+  3. One sentence that starts "People come to {config.persona.company} to" and says why they come, then what
+     that means for this product: they'd see it right as they decide what to pour, cook with or buy,
+     whichever is true for a {kind}. Never introduce yourself or describe the company.
+     Why they come: {site_line}{" Follow it with the sentence about the past client, word for word." if d.get("client") else ""}
   4. {close}{later}
 - Email 1's subject: 3 to 7 plain words naming their product, like something a friend would type.
   Lowercase except names. If there is an upcoming feature, the moment belongs in it.
@@ -1337,7 +1342,7 @@ async def redo_outdated(state) -> int:
     n = 0
     for r in await _rows(state, "SELECT company_id, status, reason, dossier_json FROM brand_research WHERE status IN ('ready','skip')"):
         d = json.loads(r["dossier_json"] or "{}")
-        old = int(d.get("v") or 0) < (READY_VERSION if r["status"] == "ready" else VERSION) and bool(d)
+        old = int(d.get("v") or 0) < (READY_VERSION if r["status"] == "ready" else SKIP_VERSION) and bool(d)
         freed = r["status"] == "skip" and (
             (r["reason"].startswith("No timely reason") and not _opt("research_require_hook"))
             or (r["reason"].startswith("The busiest page") and (d.get("best_views") or 0) >= int(_opt("research_min_views") or 0)))

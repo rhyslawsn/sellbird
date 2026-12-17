@@ -276,6 +276,7 @@ ASK = "Would you like to see Estate Pinot Noir there?"
     ("\n\n[mockup]", "", "needs [mockup]"),
     ("\n\n[mockup]", " [mockup]", "line of its own"),
     ("Ciao Sam,", "Hi Sam,", "has to start with"),
+    ("People come to us", "I'm Penny at Example Kitchen. People come to us", "introduces you"),
     (ASK, "Happy to chat further.", "end on a question"),
     (ASK, "It goes live January 24. " + ASK, "there is none for them"),
 ])

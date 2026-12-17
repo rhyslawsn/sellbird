@@ -61,7 +61,7 @@ Features: only events whose Status column starts with planned, confirmed, booked
 Past clients: one per line, saved by the owner; typed results are stripped. Ad views come live from `find_similar_clients` (your site leaves bots out) and the sentence about the client is written by code (`client_line`), which the draft must repeat word for word. Under 1,000 views, or none, the sentence has no number. MCP: brand_research (read), past_clients_propose.
 Writing: one person per company, one campaign per person. Code refuses a draft that breaks the structure, has a number or link not in the facts, quotes someone, or that the Sender's gate would refuse. One rewrite, then dropped.
 Mockup: the picture goes where the text says [mockup]; delete that line in the Outbox and it moves above the sign-off. `mockup_share` (100) under 100 offers it in words to the rest. Inline needs Resend. An email drafted to show it is held, never sent without it. Pictures are in data/mockups.
-Raising `VERSION` in brand_research.py gives skipped companies another look. Raising `READY_VERSION` redoes every ready company nobody has approved or sent to, and rejects its waiting drafts.
+Raising `VERSION` and `SKIP_VERSION` in brand_research.py gives skipped companies another look. Raising `VERSION` and `READY_VERSION` redoes every ready company nobody has approved or sent to, and rejects its waiting drafts.
 "Replace them" rejects waiting first emails written before this and takes those people out of their old campaigns.
 Tests: copy railway/tests/test_brand_research.py into a patched tree's tests/ and run it there. The upstream suite needs `SELLBIRD_RESEARCH_REQUIRED=off`.
 
