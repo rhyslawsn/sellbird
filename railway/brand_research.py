@@ -151,6 +151,7 @@ class Source:
             raise SourceError("The site connection needs an https address.")
         if not self.token:
             raise SourceError("The site connection has no key.")
+        await self._knock()
         from contextlib import AsyncExitStack
 
         from mcp import ClientSession
@@ -162,10 +163,32 @@ class Source:
             streams = await self._stack.enter_async_context(streamable_http_client(self.url, http_client=http))
             self.session = await self._stack.enter_async_context(ClientSession(streams[0], streams[1]))
             await self.session.initialize()
-        except Exception as e:
+        except BaseException as e:
             await self._close()
+            if not isinstance(e, Exception):
+                raise  # cancelled, not refused
             raise SourceError(f"Couldn't connect to your site ({type(e).__name__}). Check the address and key.") from None
         return self
+
+    async def _knock(self):
+        """Ask for the door first. The MCP client waits for an answer even when the address can't be
+        reached or the key is refused, so find that out here and say which it was."""
+        import httpx
+        hello = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "sellbird", "version": "1"}}}
+        try:
+            async with httpx.AsyncClient(timeout=20) as client:
+                async with client.stream("POST", self.url, json=hello, headers={
+                        "Authorization": f"Bearer {self.token}", "Accept": "application/json, text/event-stream"}) as r:
+                    code = r.status_code
+        except Exception as e:
+            raise SourceError(f"Couldn't reach that address ({type(e).__name__}).") from None
+        if code in (401, 403):
+            raise SourceError("Your site refused the key. Check it matches the one your site expects.")
+        if code in (404, 405) or 300 <= code < 400:
+            raise SourceError(f"There is no MCP server at that address (it answered {code}).")
+        if code >= 400:
+            raise SourceError(f"Your site answered with an error ({code}). Try again in a few minutes.")
 
     async def _close(self):
         try:
@@ -617,7 +640,7 @@ async def run(brain, state, config, env) -> dict:
     if not _opt("research_required"):
         return {}
     if not connected():
-        return {"waiting": "connect your site under Campaigns, Brand research"}
+        return {"waiting": "connect your site under Set up, Data sources"}
     await park_skipped(state)
     room = min(PER_CYCLE, int(_opt("research_per_day") or 0) - await done_today(state))
     waiting = (await _waiting(state, config))[:max(0, room)]

@@ -348,9 +348,10 @@ def test_real_mcp_round_trip(monkeypatch):
             assert (await site.call("render_placement_mockup", {"username": "x"})) == ({"alt": "x"}, JPEG)
             with pytest.raises(br.SourceError):
                 await site.call("get_recipe_demand", {})
-        with pytest.raises(br.SourceError):
-            async with br.Source(f"http://127.0.0.1:{port}/nope", "t"):
-                pass
+        for url, why in ((f"http://127.0.0.1:{port}/nope", "no MCP server"), ("http://127.0.0.1:9/mcp", "Couldn't reach")):
+            with pytest.raises(br.SourceError, match=why):
+                async with br.Source(url, "t"):
+                    pass
     asyncio.run(go())
     web.should_exit = True
 
@@ -387,3 +388,15 @@ def test_an_email_never_goes_out_without_its_mockup(home, monkeypatch, provider,
             assert Fake.picture is None and "mockup" in item["error"]
         assert br.INLINE.get() is None
     asyncio.run(go())
+
+
+@pytest.mark.parametrize("code,why", [(401, "refused the key"), (500, "error .500.")])
+def test_a_refused_key_says_so(monkeypatch, code, why):
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **k: real(transport=httpx.MockTransport(lambda r: httpx.Response(code))))
+
+    async def go():
+        async with br.Source("https://example.com/mcp", "t"):
+            pass
+    with pytest.raises(br.SourceError, match=why):
+        asyncio.run(go())

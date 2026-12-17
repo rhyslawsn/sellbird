@@ -61,3 +61,7 @@ Mockup: `mockup_share` % of people get it inline (fixed per person), the rest ar
 Past clients: one per line, saved by the owner; results are stripped. MCP: brand_research (read), past_clients_propose.
 "Replace them" rejects waiting first emails written before this and takes those people out of their old campaigns.
 Tests: copy railway/tests/test_brand_research.py into a patched tree's tests/ and run it there. The upstream suite needs `SELLBIRD_RESEARCH_REQUIRED=off`.
+
+## Data sources (patch_data_sources.py)
+Set up -> Data sources: your site (MCP), past clients, event calendars, directory pages, and product knowledge once there is some. Moved from Campaigns, Find businesses and Your company; same routes, same saved data. Set up shows each one's status. New source cards go here, with a row in `DS_ROWS`.
+Scripts appended to app.js run after the first page has opened, so their top-level state must be `var`, not `let`.

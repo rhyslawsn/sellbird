@@ -200,6 +200,7 @@ async def brand_research_action(request: Request):
     try:
         if action == "test":
             result = await brand_research.test_connection()
+            await state.set_setting("brand_research_problem", "" if result["ok"] else result["message"])
             return {"success": result["ok"], "message": result["message"]}
         if action == "clients":
             n = await brand_research.save_clients(state, str(body.get("text", ""))[:20000])
@@ -223,7 +224,7 @@ async def brand_research_action(request: Request):
 
 @app.post("/api/brand-research/clients/propose")
 async def brand_research_propose_clients(request: Request):
-    """Past clients from your agent, waiting for you to save them on Campaigns."""
+    """Past clients from your agent, waiting for you to save them in Data sources."""
     from sellbird import brand_research
     body = await _ev_body(request)
     state = _state()
@@ -232,7 +233,7 @@ async def brand_research_propose_clients(request: Request):
         n = await brand_research.propose_clients(state, str(body.get("text", ""))[:20000])
     except ValueError as e:
         return _ev_fail(e)
-    return {"ok": True, "message": f"Proposed {n} client(s). The user saves them on Campaigns, Brand research."}
+    return {"ok": True, "message": f"Proposed {n} client(s). The user saves them under Set up, Data sources."}
 
 
 @app.get("/api/event-campaigns")
@@ -248,14 +249,14 @@ sub("sellbird/mcp_server.py", "    @server.tool()\n    async def event_campaigns
     async def brand_research() -> dict:
         """Brand research: each company Sellbird looked into before writing, with its product, the
         matched page, why they fit, any news (each with its source), and why a company was skipped.
-        Read-only: the connection, settings and past clients are the owner's, on Campaigns."""
+        Read-only: the settings are the owner's, on Campaigns; the connection and past clients under Set up, Data sources."""
         return await read("/api/brand-research")
 
     @server.tool()
     async def past_clients_propose(text: str) -> dict:
         """Propose the user's past clients, one per line: Name | category | what was done for them.
-        No results or numbers: a client's name never goes next to how they performed. It waits on
-        Campaigns, Brand research until the user saves it."""
+        No results or numbers: a client's name never goes next to how they performed. It waits
+        under Set up, Data sources until the user saves it."""
         return await guarded(lambda c: c.post("/api/brand-research/clients/propose", {"text": text}))
 
     @server.tool()
@@ -339,16 +340,20 @@ async function brPicture(prospect, box) {
   if (!r || !r.success) box.checked = !box.checked;
   showToast((r && r.message) || 'That did not work.', r && r.success ? 'success' : 'error');
 }
-var _brDirty = false;
+// Each box is redrawn on its own, so saving one never throws away what you typed in another.
+function brBusy(b) { return b.dataset.dirty === '1'; }
+function brDraw(b, html) { if (!brBusy(b)) b.innerHTML = html; }
+function brClean(id) { document.getElementById(id).dataset.dirty = ''; }
 async function loadBrandResearch(how) {
   const box = document.getElementById('br-body');
   if (!box) return;
-  if (how && how.auto && (_brDirty || box.contains(document.activeElement) || box.querySelector('details[open]'))) return;
-  if (!box.dataset.wired) {
-    box.dataset.wired = '1';
-    box.addEventListener('input', () => { _brDirty = true; });
+  if (how && how.auto && (brBusy(box) || box.contains(document.activeElement) || box.querySelector('details[open]'))) return;
+  const site = document.getElementById('ds-site-body'), people = document.getElementById('ds-clients-body');  // Set up, Data sources
+  for (const b of [box, site, people]) {
+    if (b.dataset.wired) continue;
+    b.dataset.wired = '1';
+    b.addEventListener('input', () => { b.dataset.dirty = '1'; });
   }
-  _brDirty = false;
   const d = await api('/api/brand-research');
   if (!d) { box.textContent = 'Could not load brand research.'; return; }
   const opt = Object.fromEntries((d.options || []).map(o => [o.name, o]));
@@ -357,21 +362,21 @@ async function loadBrandResearch(how) {
   const state = !on ? ['wait', 'Research is off', 'The Writer is sending ordinary first emails to the Outbox.']
     : !d.connected ? ['wait', 'Connect your site to start', 'Until then Sellbird writes no new first emails.']
     : d.problem ? ['bad', 'Your site could not be used', d.problem] : null;
-  const banner = state ? '<div class="banner wait">' + icon('alert') + '<div><b>' + escHtml(state[1]) + '</b><p>' + escHtml(state[2]) + '</p></div></div>' : '';
+  const banner = state ? '<div class="banner wait">' + icon('alert') + '<div><b>' + escHtml(state[1]) + '</b><p>' + escHtml(state[2]) + '</p>' +
+    (on ? '<button class="btn btn-primary btn-sm" onclick="dsOpen(\'ds-site\')">' + (d.connected ? 'Check the connection' : 'Connect your site') + '</button>' : '') + '</div></div>' : '';
   const counts = '<p class="desc">' + (t.ready || 0) + ' ready, ' + (t.skip || 0) + ' skipped, ' + d.waiting + ' waiting. ' +
     d.today + ' researched today.</p>';
   const old = d.old_drafts && on ? '<div class="br-old"><span>' + d.old_drafts + ' waiting first email(s) were written without research.</span>' +
     '<button class="btn btn-secondary btn-sm" onclick="brAct({action: \'redo_drafts\'}, ' + jsq('Reject ' + d.old_drafts + ' old drafts and research those companies instead?') + ')">Replace them</button></div>' : '';
-  const connect = '<details' + (d.connected ? '' : ' open') + '><summary><b>Your site</b> <span class="hint">' + (d.connected ? 'connected' : 'not connected') + '</span></summary>' +
+  const connect = (d.problem ? '<p class="desc" style="color:var(--danger,#e5484d)">' + escHtml(d.problem) + '</p>' : '') +
     '<label class="form-label" for="br-url">MCP address</label><input class="form-input" id="br-url" placeholder="https://api.example.com/mcp" value="' + escHtml(d.url || '') + '">' +
     '<label class="form-label" for="br-key">Key</label><input class="form-input" id="br-key" type="password" autocomplete="off" placeholder="' + (d.key_set ? 'Saved. Type a new one to replace it' : 'A read-only key for this server') + '">' +
-    '<div class="btn-group br-row"><button class="btn btn-primary btn-sm" onclick="brConnect()">Save and test</button></div></details>';
-  const clients = '<details' + (d.clients_proposed ? ' open' : '') + '><summary><b>Past clients</b> <span class="hint">' + (d.clients ? d.clients.split('\n').length + ' saved' : 'none yet') + '</span></summary>' +
-    '<p class="desc">One per line: Name | category | what you did for them. Names can be used in emails, so leave out results; they are dropped if you add them.</p>' +
+    '<div class="btn-group br-row"><button class="btn btn-primary btn-sm" onclick="brConnect()">Save and test</button></div>';
+  const clients = '<p class="desc">One per line: Name | category | what you did for them. Names can be used in emails, so leave out results; they are dropped if you add them.</p>' +
     (d.clients_proposed ? '<div class="banner wait">' + icon('alert') + '<div><b>Your agent proposed this list</b><p>Check it, then save it.</p></div></div>' : '') +
     '<textarea class="form-input" id="br-clients" rows="8" placeholder="Example Winery | wine | pairing placement">' + escHtml(d.clients_proposed || d.clients || '') + '</textarea>' +
     '<div class="btn-group br-row"><button class="btn btn-primary btn-sm" onclick="brClients()">Save clients</button>' +
-    (d.clients_proposed ? '<button class="btn btn-ghost btn-sm" onclick="brAct({action: \'dismiss_clients\'})">Dismiss</button>' : '') + '</div></details>';
+    (d.clients_proposed ? '<button class="btn btn-ghost btn-sm" onclick="brClean(\'ds-clients-body\');brAct({action: \'dismiss_clients\'})">Dismiss</button>' : '') + '</div>';
   const settings = '<details><summary><b>Settings</b></summary>' + (d.options || []).filter(o => o.type !== 'text').map(o => o.type === 'bool'
     ? `<label class="check-line"><input type="checkbox" data-bropt="${escHtml(o.name)}" ${o.value ? 'checked' : ''}> ${escHtml(o.label)}</label><p class="desc" style="margin:0 0 8px 24px">${escHtml(o.help)}</p>`
     : `<label class="form-label">${escHtml(o.label)}<input type="number" class="form-input" data-bropt="${escHtml(o.name)}" min="${o.min}" max="${o.max}" value="${escHtml(String(o.value))}" style="max-width:120px;display:block"></label><p class="desc" style="margin:2px 0 8px">${escHtml(o.help)}</p>`).join('') +
@@ -386,8 +391,14 @@ async function loadBrandResearch(how) {
   const name = {shown: 'Mockup in the email', offered: 'Mockup offered', none: 'No mockup'};
   const split = (d.picture_results || []).length ? '<p class="desc">Replies so far: ' + d.picture_results.map(p =>
     escHtml(name[p.picture] || p.picture) + ', ' + p.replied + ' of ' + p.sent).join('; ') + '.</p>' : '';
-  box.innerHTML = banner + counts + split + old + connect + clients + settings +
-    (rows ? '<div class="subhead">Companies</div>' + rows : '');
+  brDraw(site, connect);
+  brDraw(people, clients);
+  const nClients = d.clients ? d.clients.split('\n').length : 0;
+  const manage = '<p class="desc">' + (nClients ? plural(nClients, 'past client', 'past clients') + ' saved' : 'No past clients saved') +
+    (d.clients_proposed ? ', and a list from your agent to check' : '') +
+    '. <a href="#datasources" onclick="dsOpen(\'ds-clients\');return false">Manage in Data sources</a></p>';
+  brDraw(box, banner + counts + split + old + manage + settings +
+    (rows ? '<div class="subhead">Companies</div>' + rows : ''));
   box.querySelectorAll('.br-co').forEach(el => el.addEventListener('toggle', () => { if (el.open) brPictures(); }));
 }
 async function brAct(body, ask) {
@@ -402,15 +413,18 @@ async function brConnect() {
   let r = await evPost('/api/engine-options', {options: {research_source_url: url}});
   if (r && r.success && key) r = await evPost('/api/settings/env', {SELLBIRD_SOURCE_MCP_TOKEN: key});
   if (!r || !r.success) { showToast((r && r.message) || 'Could not save.', 'error'); return; }
+  brClean('ds-site-body');
+  showToast('Testing the connection...', 'success');
   await brAct({action: 'test'});
+  loadBrandResearch();
 }
-function brClients() { brAct({action: 'clients', text: document.getElementById('br-clients').value}); }
+function brClients() { brClean('ds-clients-body'); brAct({action: 'clients', text: document.getElementById('br-clients').value}); }
 async function brOptions() {
   const options = {};
   document.querySelectorAll('#br-body [data-bropt]').forEach(el => { options[el.dataset.bropt] = el.type === 'checkbox' ? el.checked : el.value; });
   const r = await evPost('/api/engine-options', {options});
   showToast(r && r.success ? 'Saved. It applies from the next cycle.' : ((r && r.message) || 'Could not save.'), r && r.success ? 'success' : 'error');
-  if (r && r.success) loadBrandResearch();
+  if (r && r.success) { brClean('br-body'); loadBrandResearch(); }
 }
 ''', encoding="utf-8")
 css = root / "sellbird/web/app.css"

@@ -221,11 +221,13 @@ function evBusy(box) {
 async function loadEventCampaigns(how) {
   const box = document.getElementById('ev-body');
   if (!box) return;
-  if (how && how.auto && evBusy(box)) return;
-  if (!box.dataset.evWired) {
-    box.dataset.evWired = '1';
-    box.addEventListener('input', () => { _evDirty = true; });
-    box.addEventListener('change', e => { if (!e.target.closest('.sb-switch') && e.target.type !== 'file') _evDirty = true; });
+  const srcBox = document.getElementById('ds-events-body');  // Set up, Data sources
+  if (how && how.auto && (evBusy(box) || evBusy(srcBox))) return;
+  for (const b of [box, srcBox]) {
+    if (b.dataset.evWired) continue;
+    b.dataset.evWired = '1';
+    b.addEventListener('input', () => { _evDirty = true; });
+    b.addEventListener('change', e => { if (!e.target.closest('.sb-switch') && e.target.type !== 'file') _evDirty = true; });
   }
   _evDirty = false;
   const d = await api('/api/event-campaigns');
@@ -267,11 +269,14 @@ async function loadEventCampaigns(how) {
       <td style="white-space:nowrap"><label class="sb-switch" title="On or off"><input type="checkbox" ${e.enabled ? 'checked' : ''} onchange="evEnable(${jsq(e.id)}, this.checked)"><span class="sb-slider"></span></label>
         <button class="btn btn-ghost btn-sm" onclick="evAddPerson(${jsq(e.id)}, this)">Add person</button></td></tr>`;
   }).join('');
-  box.innerHTML = '<div class="subhead">Sources</div>' + (src || '<p class="desc">No event sheet yet.</p>') + add +
+  srcBox.innerHTML = (src || '<p class="desc">No event sheet yet.</p>') + add;
+  const n = (d.sources || []).length, broken = (d.sources || []).filter(s => s.error).length;
+  box.innerHTML = '<p class="desc">' + (n ? plural(n, 'calendar', 'calendars') + (broken ? ', ' + broken + ' with a problem' : '') : 'No event calendar yet') +
+    '. <a href="#datasources" onclick="dsOpen(\'ds-events\');return false">Manage in Data sources</a></p>' +
     '<details style="margin:12px 0"><summary><b>Settings</b></summary><div style="margin-top:8px">' + opts +
     '<button class="btn btn-primary btn-sm" onclick="evSaveOptions()">Save settings</button></div></details>' +
     '<div class="subhead">Events</div>' + (rows ? '<div style="overflow:auto"><table class="table"><thead><tr><th>Event</th><th>Date</th><th>Outreach starts</th><th>Fits</th><th>Status</th><th>So far</th><th></th></tr></thead><tbody>' + rows + '</tbody></table></div>'
-      : '<p class="desc">Events appear here once a sheet is read.</p>') +
+      : '<p class="desc">Events appear here once a calendar is read.</p>') +
     '<p class="desc" style="margin-top:10px">Always: past events add no new people; a company that fits several events gets the best fit with the most reach, and at most one event campaign every 30 days; someone already in another campaign joins only when you add them.</p>';
 }
 async function evAddSheet() {
@@ -324,7 +329,7 @@ function evAddPerson(id, btn) {
 }
 async function evSavePage(url, name) {
   const r = await evPost('/api/discover/pages', {pages: [{url, note: 'For event: ' + name}], add: true});
-  if (r && r.success) showToast('Saved to directory pages on Find businesses.', 'success');
+  if (r && r.success) showToast('Saved to directory pages in Data sources.', 'success'), _pagesLoaded = false;
   else showToast((r && r.message) || 'Could not save that page.', 'error');
 }
 async function evSaveOptions() {
