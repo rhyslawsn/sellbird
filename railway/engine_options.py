@@ -107,6 +107,16 @@ OPTIONS: dict[str, dict] = {
         "label": "Least visits a page needs (last 28 days)",
         "help": "Quieter pages are never offered to a brand. 0 allows any page.",
     },
+    "research_min_reach": {
+        "type": "int", "default": 10000, "min": 0, "max": 100000000, "env": "SELLBIRD_RESEARCH_MIN_REACH",
+        "label": "Least views a month worth quoting",
+        "help": "When the recipes that suit a brand get fewer views than this, the email leaves the number out.",
+    },
+    "research_site_reach": {
+        "type": "int", "default": 0, "min": 0, "max": 1000000000, "env": "SELLBIRD_RESEARCH_SITE_REACH",
+        "label": "People who visit your site each month",
+        "help": "Quoted instead when that number is too small. 0 leaves it out.",
+    },
     "research_greeting": {
         "type": "text", "default": "Ciao", "env": "SELLBIRD_RESEARCH_GREETING",
         "label": "Greeting",

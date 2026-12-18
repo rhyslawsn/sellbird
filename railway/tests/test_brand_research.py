@@ -116,6 +116,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("SELLBIRD_SOURCE_MCP_URL", "https://example.com/mcp")
     monkeypatch.setenv(br.TOKEN_ENV, "t")
     monkeypatch.setenv("SELLBIRD_MOCKUP_SHARE", "100")
+    monkeypatch.setenv("SELLBIRD_RESEARCH_MIN_REACH", "1000")
     for name in ("SELLBIRD_RESEARCH_REQUIRED", "SELLBIRD_RESEARCH_REQUIRE_HOOK", "SELLBIRD_RESEARCH_REQUIRE_MOCKUP"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(engine_options, "_saved", {})
@@ -796,6 +797,39 @@ def test_reach_comes_from_the_site_and_old_drafts_are_redone(home, monkeypatch):
         [row] = await write(state, brain)
         assert "4,300 views a month and growing" in row["body"]
         assert await research(state, Brain(), Newer(), monkeypatch) == {}
+    asyncio.run(go())
+
+
+def test_a_small_group_gives_way_to_the_sites_own_reach(home, monkeypatch):
+    d = {**DOSSIER, "group": {"views": 4300, "recipes": 150, "growing": True}}
+    assert br._worth_quoting(d) == d
+    monkeypatch.setenv("SELLBIRD_RESEARCH_MIN_REACH", "10000")
+    plain = br._worth_quoting(d)
+    assert not plain["group"] and not plain["site"] and "4,300" not in br._facts_text(plain, "shown")
+    monkeypatch.setenv("SELLBIRD_RESEARCH_SITE_REACH", "90000")
+    assert not br._worth_quoting({**d, "event": EVENT})["site"]        # the campaign has its own figure
+    site = br._worth_quoting(d)
+    facts = br._facts_text(site, "shown")
+    assert "about 90,000 a month" in facts and "4,300" not in facts
+    text = br._signed("Ciao Sam,\n\nAbout 90,000 people a month come to us to decide what to cook, and I think Estate Pinot Noir belongs next "
+                      "to some of those dishes.\n\nHere's how it could look on a mushroom chicken rigatoni:\n\n[mockup]\n\nThey'd see it right as "
+                      "they decide what to pour. We've partnered with Hilltop Cellars in a similar project.\n\nWould you like to see which other "
+                      "recipes it could go on?", config())
+    mail = [{"subject": "Estate Pinot Noir with rigatoni", "body": text}]
+    assert br.draft_problems(mail, site, facts, "shown", greeting="Ciao Sam,") == []
+    mail[0]["body"] = text.replace("About 90,000", "Many")
+    assert any("how many people" in p for p in br.draft_problems(mail, site, facts, "shown", greeting="Ciao Sam,"))
+
+    async def go():
+        state, _, _ = await setup(home)
+        await research(state, Brain(), Site(), monkeypatch)
+        row = (await br._rows(state, "SELECT dossier_json FROM brand_research"))[0]
+        await br._exec(state, "UPDATE brand_research SET dossier_json=?", (json.dumps({**json.loads(row["dossier_json"]), "group": d["group"]}),))
+        brain = Brain([[mail[0] | {"body": text.split("\n\nAll the best")[0]}, *EMAILS[1:]]])
+        [row] = await write(state, brain)
+        prompt = next(p for t, p in brain.prompts if t == "researched_email")
+        assert "About 90,000 people a month" in prompt and "4,300" not in prompt and 'starts "People come to' not in prompt
+        assert "90,000" in row["body"]
     asyncio.run(go())
 
 

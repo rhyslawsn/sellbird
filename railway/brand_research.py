@@ -1022,6 +1022,13 @@ def _timing(d: dict) -> str:
     return f"It goes live {_feature_date(d)}" + (f", and we're confirming partners until {_day(closes)}." if closes else ".")
 
 
+def _worth_quoting(d: dict) -> dict:
+    """The dossier with a reach figure worth quoting: the matching recipes' views, else the whole site's visitors."""
+    if not d.get("group") or d["group"]["views"] >= int(_opt("research_min_reach") or 0):
+        return d
+    return {**d, "group": None, "site": 0 if d.get("event") else int(_opt("research_site_reach") or 0)}
+
+
 def _facts_text(d: dict, mode: str) -> str:
     lines = [f"- Their product: {d['product']['name']} (a {d['kind']})" + (" (their site calls it a best seller)" if d.get("bestseller") else "")]
     if d.get("uses"):
@@ -1031,6 +1038,8 @@ def _facts_text(d: dict, mode: str) -> str:
         g = d["group"]
         lines.append(f"- Our recipes that suit it: {g['recipes']} of them, together viewed over {g['views']:,} times a month"
                      + (" and growing." if g["growing"] else ". Not growing right now, so don't say it is."))
+    if d.get("site"):
+        lines.append(f"- People who come to our site to decide what to cook: about {d['site']:,} a month")
     lines.append(f"- {'One of those recipes' if d.get('group') else 'Our recipe'}: {d['page']['dish']}. Nobody's {d['kind']} is next to it yet.")
     if d.get("why"):
         lines.append(f"- Why they fit: {d['why']}")
@@ -1125,6 +1134,8 @@ def draft_problems(emails: list[dict], d: dict, facts: str, mode: str, names=(),
                 found.append(f"leaves out how many views the recipes get ({group['views']:,} a month)")
             if group and re.search(rf"{group['views']:,}\s+(home )?(cooks|people|readers|visitors)\b", body, re.I):
                 found.append("calls views people; the figure counts views")
+            if d.get("site") and f"about {d['site']:,} people" not in body.lower():
+                found.append(f"leaves out how many people come to the site (about {d['site']:,} people a month)")
             if not (group and group["growing"]) and re.search(r"\bgrowing\b", body, re.I):
                 found.append("says growing, which the facts don't")
             if not group and _SELF_OPENING_RE.match(_first_line(body)):
@@ -1176,7 +1187,7 @@ async def write_sequence(writer, prospect, length: int) -> list[dict] | None:
     if not entry or entry["status"] != "ready":
         return None
     from sellbird.untrusted import UNTRUSTED_RULE, fence
-    d, config = entry["dossier"], writer.config
+    d, config = _worth_quoting(entry["dossier"]), writer.config
     has_picture = bool(entry["mockup"]) and mockup_path(prospect.company_id).is_file()
     mode = picture_mode(prospect.id, has_picture, config.channels.email.provider)
     facts = _facts_text(d, mode)
@@ -1201,6 +1212,11 @@ async def write_sequence(writer, prospect, length: int) -> list[dict] | None:
                    f'{" and growing" if g["growing"] else ""}, and they\'d pair beautifully with {product}."'
                    "\n  2. How it could look on one of them: our recipe, with why the two go together in a few words")
         close = f"Ask if they would like to see {product} in front of those readers."
+    elif d.get("site"):
+        opening = (f'Close to: "About {d["site"]:,} people a month come to {config.persona.company} to decide what to cook, and I think '
+                   f'{product} belongs next to some of those dishes."'
+                   "\n  2. How it could look on one of them: our recipe, with why the two go together in a few words")
+        close = f"Ask if they would like to see which other recipes {product} could go on."
     else:
         opening = (f"The empty spot: there is our recipe on our site, and no {kind} next to it yet. Start with \"There's\"."
                    "\n  2. That you think their product would be a lovely match for it, with the reason in a few words")
@@ -1214,6 +1230,10 @@ async def write_sequence(writer, prospect, length: int) -> list[dict] | None:
         + ("\n- The last email, 10 to 25 words: ask if there is someone else who looks after this. No guilt." if length > 2 else ""))
     site_line = _opt("research_site_line") or (
         _intro(config) + (" Our recipes let them recreate a restaurant's dish at home." if d["page"].get("restaurant") else ""))
+    moment = f"they'd see it right as they decide what to pour, cook with or buy,\n     whichever is true for a {kind}. Never introduce yourself or describe the company."
+    why_here = (f"One short sentence on what that means for this product: {moment}" if d.get("site") else
+                f'One sentence that starts "People come to {config.persona.company} to" and says why they come, then what\n'
+                f"     that means for this product: {moment}\n     Why they come: {site_line}")
     prompt = f"""You are {first} from {config.persona.company}. {_intro(config)}
 You looked into this company before writing. Write the way a thoughtful colleague would: specific, warm,
 short. It must not read like a template or a pitch.
@@ -1227,10 +1247,7 @@ FACTS, everything you may say about them or about your work:
 Write {length} email{"s" if length > 1 else ""}. Every one starts with "{greeting}" on its own line.
 - Email 1, 70 to 140 words, short paragraphs in this order:
   1. {opening}{picture}
-  3. One sentence that starts "People come to {config.persona.company} to" and says why they come, then what
-     that means for this product: they'd see it right as they decide what to pour, cook with or buy,
-     whichever is true for a {kind}. Never introduce yourself or describe the company.
-     Why they come: {site_line}{" Follow it with the sentence about the past client, word for word." if d.get("client") else ""}
+  3. {why_here}{" Follow it with the sentence about the past client, word for word." if d.get("client") else ""}
   4. {close}{later}
 - Email 1's subject: 3 to 7 plain words naming their product, like something a friend would type.
   Lowercase except names. If there is an upcoming feature, the moment belongs in it.
