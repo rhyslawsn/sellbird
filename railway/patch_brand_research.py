@@ -462,6 +462,8 @@ function brNumbers(r, connected) {
   if (!connected) return '';
   const rows = r.metrics || [], fell = rows.filter(m => m.was);
   const when = r.read ? new Date(r.read).toLocaleDateString(undefined, {month: 'short', day: 'numeric'}) : '';
+  const raws = rows.some(m => typeof m.raw === 'number');
+  const raw = m => typeof m.raw === 'number' ? escHtml(Number(m.raw).toLocaleString() + (m.unit === 'percent' ? '%' : '')) : '<span class="hint">None</span>';
   const show = m => m.value === null || m.value === undefined ? '<span class="hint">No number right now</span>'
     : escHtml(Number(m.value).toLocaleString() + (m.unit === 'percent' ? '%' : '+ ' + m.unit)) +
       (m.countedOn ? ' <span class="hint">counted by hand ' + escHtml(m.countedOn) + '</span>' : '') +
@@ -471,7 +473,9 @@ function brNumbers(r, connected) {
       ? '<p class="desc">Last 28 days, read ' + escHtml(when) + '. Emails use the recipe views' + (r.fresh ? '' : ', but not now: these are over a week old') + '.</p>' +
         (fell.length ? '<div class="banner wait">' + icon('alert') + '<div><b>' + plural(fell.length, 'number', 'numbers') + ' fell by more than half</b><p>Check ' +
           escHtml(fell.map(m => m.label).join(', ')) + '.</p></div></div>' : '') +
-        '<div class="desk-context br-numbers">' + rows.map(m => '<div class="k">' + escHtml(m.label) + '</div><div class="v">' + show(m) + '</div>').join('') + '</div>'
+        '<table class="br-numbers"><thead><tr><th scope="col">Number</th>' + (raws ? '<th scope="col">Raw total</th>' : '') + '<th scope="col">For emails</th></tr></thead><tbody>' +
+        rows.map(m => '<tr><td>' + escHtml(m.label) + '</td>' + (raws ? '<td>' + raw(m) + '</td>' : '') + '<td>' + show(m) + '</td></tr>').join('') + '</tbody></table>' +
+        (raws ? '<p class="desc">Raw totals count everything, bots included. Emails never use them.</p>' : '')
       : '') +
     (r.problem ? '<p class="desc">' + escHtml(r.problem) + '</p>' : '') +
     '<div class="btn-group br-row"><button class="btn btn-secondary btn-sm" onclick="brAct({action: \'reach\'})">Read numbers now</button></div>';
@@ -510,7 +514,10 @@ css.write_text(css.read_text(encoding="utf-8") + '''
 #br-body .br-row{margin-top:8px}
 .br-old{display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap;border:1px solid var(--line,#2a2f36);border-radius:8px;padding:10px 12px;margin:8px 0}
 .br-co .br-facts{margin:8px 0}
-.br-numbers{margin:8px 0}
+.br-numbers{margin:8px 0;border-collapse:collapse;width:100%;max-width:720px;font-size:14px}
+.br-numbers th,.br-numbers td{text-align:left;font-weight:400;padding:6px 12px 6px 0;border-bottom:1px solid var(--line,#2a2f36);vertical-align:top}
+.br-numbers thead th{font-weight:600}
+.br-numbers td{font-variant-numeric:tabular-nums}
 .br-bulk{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:8px 0}
 #br-bulk-go{margin-left:auto}
 .br-pic{margin:12px 0}

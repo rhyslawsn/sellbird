@@ -826,7 +826,7 @@ def test_your_numbers_come_from_your_site(home, monkeypatch):
             self.calls.append((tool, args))
             if self.fail == tool:
                 raise br.SourceError("get_reach: down")
-            return {"metrics": [{"id": "recipes", "label": "All recipe pages", "unit": "views", "value": self.recipes},
+            return {"metrics": [{"id": "recipes", "label": "All recipe pages", "unit": "views", "value": self.recipes, "raw": 125432},
                                 {"id": "pairings", "label": "Drink pairing", "unit": "views", "value": None}, "junk"]}, None
 
     async def age(state, **by):
@@ -845,7 +845,8 @@ def test_your_numbers_come_from_your_site(home, monkeypatch):
         site.offers = True
         assert await br.sync_reach(state) == {}                 # not again within the hour
         assert (await br.sync_reach(state, force=True))["message"] == "Read 1 of 2 numbers from your site."
-        assert await br.site_views(state) == 120000
+        assert await br.site_views(state) == 120000             # never the raw total, which has bots in it
+        assert [m["raw"] for m in (await br.reach(state))["metrics"]] == [125432, None]
         assert await br.sync_reach(state) == {}                 # once a day
         await age(state, tried=2)
         site.recipes = 40000

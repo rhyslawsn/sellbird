@@ -285,9 +285,10 @@ async def sync_reach(state, force: bool = False) -> dict:
     for m in rows[:40]:
         value = m.get("value")
         value = int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else None
-        was = before.get(m["id"])
+        was, raw = before.get(m["id"]), m.get("raw")
+        raw = raw if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw >= 0 else None
         metrics.append({"id": str(m["id"])[:40], "label": _clean(str(m["label"]))[:80], "unit": str(m.get("unit") or "")[:20],
-                        "value": value, "countedOn": str(m.get("countedOn") or "")[:10],
+                        "value": value, "raw": raw, "countedOn": str(m.get("countedOn") or "")[:10],
                         "was": was if was and (value or 0) < was * REACH_FELL else None})
     await state.set_setting(REACH_KEY, json.dumps({"read": tried, "tried": tried, "problem": "", "metrics": metrics}))
     return {"ok": True, "message": f"Read {sum(m['value'] is not None for m in metrics)} of {len(metrics)} numbers from your site."}
