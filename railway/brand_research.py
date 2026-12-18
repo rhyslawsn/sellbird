@@ -40,7 +40,7 @@ CLIENTS_PROPOSED_KEY = "past_clients_proposed"
 MAX_TRIES = 3
 FRESH_DAYS = 60
 PER_CYCLE = 4
-FIRST_MAX_WORDS = 145
+FIRST_MAX_WORDS = 165
 FOLLOW_MAX_WORDS = 55
 CARD_MAX = 90
 VERSION = 5  # stamped on every piece of research
@@ -730,8 +730,9 @@ Past clients:
 - why: one short plain reason about the food itself. No claims about the product that aren't above.
 - card, second_card: the line shown beside the product on each page, {CARD_MAX} characters at most, plain
   words, no exclamation mark.
-- feature: the number of an upcoming feature, only when this sort of product is one it is for AND the page
-  you picked would belong in it. If a natural-fit page belongs in a fitting feature, pick that page. When
+- feature: look at this before you settle on a page, because a date gives them a reason to answer now, and a
+  fitting feature beats a busier page. The number of an upcoming feature, only when this sort of product is one it is for AND the page
+  you picked would belong in it. If any natural-fit page belongs in a fitting feature, pick that page. When
   the status says only part of a feature is planned, only that part counts. null when in doubt: a
   forced link is worse than none.
 - client: the number of the past client most like this brand, or null if none is in a similar line. Among
@@ -1008,6 +1009,19 @@ def _feature_date(d: dict) -> str:
     return f"{when:%B} {when.day}"
 
 
+def _day(iso: str) -> str:
+    when = datetime.fromisoformat(iso)
+    return f"{when:%B} {when.day}"
+
+
+def _timing(d: dict) -> str:
+    """When it goes live and until when they can join, only as the calendar has it."""
+    closes = d["event"].get("deadline") or ""
+    if closes == "now":
+        return f"It goes live {_feature_date(d)}, and we're confirming partners now."
+    return f"It goes live {_feature_date(d)}" + (f", and we're confirming partners until {_day(closes)}." if closes else ".")
+
+
 def _facts_text(d: dict, mode: str) -> str:
     lines = [f"- Their product: {d['product']['name']} (a {d['kind']})" + (" (their site calls it a best seller)" if d.get("bestseller") else "")]
     if d.get("uses"):
@@ -1022,7 +1036,7 @@ def _facts_text(d: dict, mode: str) -> str:
         lines.append(f"- Why they fit: {d['why']}")
     if d.get("event"):
         e = d["event"]
-        lines.append(f"- Our upcoming feature, which this recipe is part of: {_dish(e['name'])}. It goes live {_feature_date(d)}.")
+        lines.append(f"- Our upcoming feature, which this recipe is part of: {_dish(e['name'])}. {_timing(d)}")
         if e.get("angle"):
             lines.append(f"- Internal notes on the feature, to understand it, never to repeat: {_dish(e['angle'])}")
         for s in e.get("searches") or []:
@@ -1098,6 +1112,8 @@ def draft_problems(emails: list[dict], d: dict, facts: str, mode: str, names=(),
                 found.append("leaves out the past client")
             if event and _feature_date(d) not in body:
                 found.append(f"doesn't say when the feature goes live ({_feature_date(d)})")
+            if event and event.get("deadline") and _timing(d).lower() not in body.lower():
+                found.append(f"changes when they can join; use this word for word: {_timing(d)}")
             if event and event.get("searches") and not any(f"{s['count']:,}" in body for s in event["searches"]):
                 found.append("leaves out the search figure")
             if not event and re.search(r"\b(goes live|coming up|upcoming|we're putting together|campaign)\b", text, re.I):
@@ -1178,7 +1194,7 @@ async def write_sequence(writer, prospect, length: int) -> list[dict] | None:
                    + f"\n  2. One of them is our recipe, and it has no {kind} yet. Then that you think their product would be a lovely match for it"
                    + (f". Say too that our recipes like it already get over {d['group']['views']:,} views a month" + (" and growing" if d["group"]["growing"] else "")
                       if d.get("group") else ""))
-        close = f'It goes live {_feature_date(d)}. Then ask if they would like to see {product} in it.'
+        close = f'"{_timing(d)}", word for word. Then ask if they would like to see {product} in it.'
     elif d.get("group"):
         g = d["group"]
         opening = (f'What they get. Close to: "We have a group of recipes that get over {g["views"]:,} views a month'
@@ -1209,7 +1225,7 @@ FACTS, everything you may say about them or about your work:
 {UNTRUSTED_RULE}
 
 Write {length} email{"s" if length > 1 else ""}. Every one starts with "{greeting}" on its own line.
-- Email 1, 70 to 125 words, short paragraphs in this order:
+- Email 1, 70 to 140 words, short paragraphs in this order:
   1. {opening}{picture}
   3. One sentence that starts "People come to {config.persona.company} to" and says why they come, then what
      that means for this product: they'd see it right as they decide what to pour, cook with or buy,
@@ -1288,6 +1304,9 @@ async def picture_for(state, item: dict) -> dict | None:
         raise FileNotFoundError("the mockup this email shows is missing")
     entry = (await _status_of(state, [rows[0]["company_id"]])).get(rows[0]["company_id"]) or {}
     d = entry.get("dossier") or {}
+    event, today = d.get("event") or {}, _now().date().isoformat()
+    if step == 1 and any(day and day != "now" and day < today for day in (event.get("deadline"), event.get("date"))):
+        raise ValueError("the campaign date in it has passed; research this company again")
     page = d.get("second" if step == 2 else "page") or {}
     alt = f"Concept: {(d.get('product') or {}).get('name', 'your product')} on our {_dish(page.get('title') or 'recipe')} page"
     return {"data": path.read_bytes(), "alt": alt[:200]}

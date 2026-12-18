@@ -26,10 +26,11 @@ from datetime import date, datetime, timedelta, timezone
 
 logger = logging.getLogger("sellbird.event_campaigns")
 
-FIELDS = ("event", "date", "starts", "keywords", "lead_days", "angle", "demand", "status")
+FIELDS = ("event", "date", "starts", "keywords", "lead_days", "angle", "demand", "status", "deadline")
 FIELD_LABELS = {"event": "Event", "date": "Date", "starts": "Outreach starts (date)",
                 "keywords": "Industries / keywords", "lead_days": "Lead time (days)", "angle": "Angle or notes",
-                "demand": "Search demand", "status": "Status (planned or not)"}
+                "demand": "Search demand", "status": "Status (planned or not)",
+                "deadline": "Booking deadline"}
 # Fields are matched in this order, each by its patterns in priority order, so a sheet with
 # both "Feature window" and "Feature publish dates" gets the window as the event's date.
 _HEADER_HINTS = (
@@ -37,6 +38,7 @@ _HEADER_HINTS = (
     ("lead_days", (r"lead[ -]?time|days? before", r"\blead\b|\bnotice\b|\badvance\b")),
     ("date", (r"^(event )?date$", r"\bwindow\b", r"\bdates?\b", r"\bwhen\b|\bday of\b",
               r"\bpublish|\bgoes live\b|\blaunch")),
+    ("deadline", (r"book(ing)?s? (deadline|by|close)", r"\bdeadline\b")),
     ("demand", (r"search (demand|volume)", r"\bdemand\b")),
     ("status", (r"^status\b", r"\bstatus\b|\bconfirmed\b")),
     ("keywords", (r"industr|keyword", r"sponsor\w* categor", r"categor|sector|audience|target|niche|\btags?\b")),
@@ -80,7 +82,7 @@ async def _ensure(db) -> None:
     await db.execute("""CREATE TABLE IF NOT EXISTS event_prospects (
         event_id TEXT, prospect_id TEXT, company_id TEXT DEFAULT '', manual INTEGER DEFAULT 0,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (event_id, prospect_id))""")
-    for col in ("raw_starts", "starts", "demand", "status"):  # columns added since the first version
+    for col in ("raw_starts", "starts", "demand", "status", "deadline"):  # columns added since the first version
         try:
             await db.execute(f"ALTER TABLE event_items ADD COLUMN {col} TEXT DEFAULT ''")
         except Exception:
@@ -270,6 +272,8 @@ def rows_to_events(headers, rows, mapping, year: int | None = None) -> list[dict
         if ev["demand"] and isinstance(mapping.get("demand"), int):  # the heading often says where: "(Google, US + Canada)"
             ev["demand"] += f" [{headers[mapping['demand']]}]"
         ev["status"] = _cell(row, mapping.get("status"))[:200]
+        closes = _cell(row, mapping.get("deadline"))
+        ev["deadline"] = "now" if re.match(r"(?i)^(now|asap|immediately|today)\b", closes) else parse_date(closes, year=year)
         ev["row_key"] = re.sub(r"\W+", " ", name.lower()).strip() + "|" + (ev["date"] or raw_date.lower())
         ev["row_hash"] = row_hash  # the agent's part depends on the fields above, not on demand or status
         out.append(ev)
@@ -333,7 +337,7 @@ async def read_source(state, sid: str, brain=None) -> dict:
                 if "event" in found:
                     mapping, by = found, "agent"
         for field, col in guess_mapping(headers).items():  # columns you chose before these fields existed
-            if field in ("demand", "status") and field not in mapping and col not in mapping.values():
+            if field in ("demand", "status", "deadline") and field not in mapping and col not in mapping.values():
                 mapping[field] = col
         error = "" if ("event" in mapping and "date" in mapping) else \
             "Couldn't tell which columns hold the event and its date. Choose them below."
@@ -357,15 +361,16 @@ async def _store_events(state, sid, events) -> None:
         for e in events:
             await db.execute(
                 "INSERT INTO event_items (id, source_id, row_key, present, name, raw_date, date, keywords, lead_days, "
-                "angle, row_hash, updated_at, raw_starts, starts, demand, status) VALUES (?,?,?,1,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "angle, row_hash, updated_at, raw_starts, starts, demand, status, deadline) VALUES (?,?,?,1,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(source_id, row_key) DO UPDATE SET present=1, name=excluded.name, raw_date=excluded.raw_date, "
                 "date=CASE WHEN excluded.date != '' THEN excluded.date ELSE event_items.date END, "
                 "keywords=excluded.keywords, lead_days=excluded.lead_days, angle=excluded.angle, "
                 "row_hash=excluded.row_hash, updated_at=excluded.updated_at, raw_starts=excluded.raw_starts, "
-                "starts=excluded.starts, demand=excluded.demand, status=excluded.status",
+                "starts=excluded.starts, demand=excluded.demand, status=excluded.status, "
+                "deadline=excluded.deadline",
                 (_id(), sid, e["row_key"], e["name"], e["raw_date"], e["date"], e["keywords"], e["lead_days"],
                  e["angle"], e["row_hash"], _now().isoformat(), e["raw_starts"], e["starts"],
-                 e["demand"], e["status"]))
+                 e["demand"], e["status"], e["deadline"]))
         await db.commit()
     logger.info(f"Event campaigns: {len(keys)} event(s) from source {sid}")
 
@@ -638,9 +643,12 @@ async def planned_features(state, soonest: int = 10, latest: int = 150) -> list[
             days = (date.fromisoformat(use["date"]) - today).days
         except ValueError:
             continue
+        closes = ev.get("deadline") or ""
+        if closes not in ("", "now") and closes < (today + timedelta(days=2)).isoformat():
+            continue  # booking has closed, or will before they can answer
         if soonest <= days <= latest:
             out.append({"name": ev["name"], "date": use["date"], "keywords": use["keywords"], "angle": use["angle"],
-                        "status": ev["status"], "searches": searches(ev["demand"], today)})
+                        "status": ev["status"], "deadline": closes, "searches": searches(ev["demand"], today)})
     return out
 
 

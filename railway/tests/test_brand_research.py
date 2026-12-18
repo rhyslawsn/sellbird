@@ -301,12 +301,12 @@ def test_the_campaign_version(home, old, new, why):
     assert problems == [] if why is None else any(why in p for p in problems)
 
 
-def calendar(status, days=40):
+def calendar(status, days=40, closes=""):
     when = (br._now() + br.timedelta(days=days)).strftime("%b %d, %Y")
     last = br._now().year - (br._now().month <= 2)
-    return ("ID,Title,Editorial angle,Search demand,Brand partners & categories,Target publish,Status / source\n"
+    return ("ID,Title,Editorial angle,Search demand,Brand partners & categories,Target publish,Booking deadline,Status / source\n"
             f"W1,Date Night,dinners for two,\"'valentines day dinner' had 49.5K searches in Jan {last} and 135K in Feb {last}.\","
-            f"wine; chocolate,\"{when}\",{status}\n")
+            f"wine; chocolate,\"{when}\",\"{closes}\",{status}\n")
 
 
 def test_only_planned_features_are_promised(home, monkeypatch):
@@ -782,3 +782,43 @@ def test_reach_comes_from_the_site_and_old_drafts_are_redone(home, monkeypatch):
         assert "4,300 views a month and growing" in row["body"]
         assert await research(state, Brain(), Newer(), monkeypatch) == {}
     asyncio.run(go())
+
+
+def test_the_deadline_is_the_calendars(home, monkeypatch):
+    from sellbird import event_campaigns as ec
+
+    def day(n):
+        return br._now() + br.timedelta(days=n)
+
+    async def go():
+        found = {}
+        for name, closes in (("soon", f"{day(6):%b %d, %Y}"), ("now", "Now (Dec 2026)"), ("none", "TBC"), ("closed", f"{day(-3):%b %d, %Y}")):
+            state, _, _ = await setup(home)
+            await ec.add_source(state, "csv", name="c", csv_text=calendar("Planned", closes=closes))
+            found[name] = await ec.planned_features(state)
+            (home / "t.db").unlink()
+        assert found["closed"] == []                      # nobody is offered a spot they can't book
+        live = br._day(found["soon"][0]["date"])
+        says = {k: br._timing({"event": v[0]}) for k, v in found.items() if v}
+        assert says["soon"] == f"It goes live {live}, and we're confirming partners until {br._day(day(6).date().isoformat())}."
+        assert says["now"].endswith("and we're confirming partners now.") and says["none"] == f"It goes live {live}."
+
+        state, cid, ids = await setup(home)
+        await research(state, Brain(), Site(), monkeypatch)
+        [row] = await write(state, Brain())
+        assert await br.picture_for(state, dict(row))
+        d = json.loads((await br._rows(state, "SELECT * FROM brand_research"))[0]["dossier_json"])
+        d["event"] = {"date": day(20).date().isoformat(), "deadline": day(-1).date().isoformat()}
+        await br._exec(state, "UPDATE brand_research SET dossier_json=?", (json.dumps(d),))
+        with pytest.raises(ValueError, match="has passed"):  # approved late: held, not sent
+            await br.picture_for(state, dict(row))
+    asyncio.run(go())
+
+
+def test_the_deadline_is_kept_word_for_word(home):
+    d = {**campaign_dossier(), "event": {**EVENT, "deadline": "2027-01-10"}}
+    facts = br._facts_text(d, "shown")
+    body = CAMPAIGN["body"].replace("It goes live January 24.", "It goes live January 24, and we're confirming partners until January 10.")
+    ok, loose = ([{**CAMPAIGN, "body": br._signed(b, config())}] for b in (body, CAMPAIGN["body"]))
+    assert br.draft_problems(ok, d, facts, "shown", greeting="Ciao Sam,") == []
+    assert any("word for word" in p for p in br.draft_problems(loose, d, facts, "shown", greeting="Ciao Sam,"))
