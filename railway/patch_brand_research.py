@@ -212,6 +212,13 @@ async def brand_research_action(request: Request):
         if action == "retry":
             n = await brand_research.retry(state, str(body.get("company_id", "")))
             return {"success": bool(n), "message": "Back in line for research." if n else "An email to this company was already approved or sent."}
+        if action == "retry_many":
+            ids = body.get("company_ids")
+            if not isinstance(ids, list) or not ids:
+                return _ev_fail("Tick at least one company.")
+            n, left = await brand_research.retry_many(state, ids[:500])
+            note = f" {left} left alone: an email was already approved or sent, or it is in line already." if left else ""
+            return {"success": bool(n), "message": f"{n} back in line for research.{note}"}
         if action == "redo_drafts":
             n = await brand_research.redo_drafts(state)
             return {"success": True, "message": f"Rejected {n} old draft(s). Their companies are in line for research."}
@@ -388,7 +395,17 @@ async function loadBrandResearch(how) {
     : `<label class="form-label">${escHtml(o.label)}<input type="number" class="form-input" data-bropt="${escHtml(o.name)}" min="${o.min}" max="${o.max}" value="${escHtml(String(o.value))}" style="max-width:120px;display:block"></label><p class="desc" style="margin:2px 0 8px">${escHtml(o.help)}</p>`).join('') +
     '<button class="btn btn-primary btn-sm" onclick="brOptions()">Save settings</button></details>';
   const label = {ready: 'Ready', skip: 'Skipped', retry: 'Will retry', 'new': 'Waiting'};
-  const rows = (d.companies || []).map(c => '<details class="br-co"><summary><b>' + escHtml(c.name || c.domain || '') + '</b> ' +
+  const redo = (d.companies || []).filter(c => c.status === 'ready' || c.status === 'skip');
+  _brRedo = Object.fromEntries(redo.map(c => [c.id, c.status]));
+  _brPerDay = opt.research_per_day ? opt.research_per_day.value : 0;
+  for (const id of [..._brSel]) if (!_brRedo[id]) _brSel.delete(id);
+  const bulk = redo.length ? '<div class="br-bulk" oninput="event.stopPropagation()"><span class="hint">Select</span>' +
+    [['all', 'All'], ['ready', 'Ready'], ['skip', 'Skipped'], ['none', 'None']].map(([k, v]) =>
+      '<button class="btn btn-ghost btn-sm" onclick="brSelect(\'' + k + '\')">' + v + '</button>').join('') +
+    '<button class="btn btn-secondary btn-sm" id="br-bulk-go" onclick="brRedoMany()" disabled>Research again</button></div>' : '';
+  const rows = (d.companies || []).map(c => '<details class="br-co"><summary>' + (_brRedo[c.id]
+    ? '<input type="checkbox" data-brsel="' + escHtml(c.id) + '" aria-label="' + escHtml('Select ' + (c.name || c.domain || 'company')) + '"' +
+      ' oninput="event.stopPropagation()" onchange="brTick(this)"> ' : '') + '<b>' + escHtml(c.name || c.domain || '') + '</b> ' +
     '<span class="tag' + (c.status === 'ready' ? ' t-ok' : '') + '">' + escHtml(label[c.status] || c.status) + '</span> <span class="hint">' +
     escHtml(c.status === 'ready' && c.product && c.page ? c.product.name + ' on ' + c.page.title : (c.reason || '')) + '</span></summary>' +
     (c.product ? brFacts(c) : '') + (c.has_picture ? '<div class="br-pic"><img data-brpic="' + escHtml(c.id) + '" alt="Mockup"></div>' : '') +
@@ -405,8 +422,35 @@ async function loadBrandResearch(how) {
     (d.clients_proposed ? ', and a list from your agent to check' : '') +
     '. <a href="#datasources" onclick="dsOpen(\'ds-clients\');return false">Manage in Data sources</a></p>';
   brDraw(box, banner + counts + split + old + manage + settings +
-    (rows ? '<div class="subhead">Companies</div>' + rows : ''));
+    (rows ? '<div class="subhead">Companies</div>' + bulk + rows : ''));
+  brSelShow();
   box.querySelectorAll('.br-co').forEach(el => el.addEventListener('toggle', () => { if (el.open) brPictures(); }));
+}
+// Research several companies again. The ticks live here, so the list can refresh without losing them.
+var _brSel = new Set(), _brRedo = {}, _brPerDay = 0;
+function brTick(el) { if (el.checked) _brSel.add(el.dataset.brsel); else _brSel.delete(el.dataset.brsel); brSelShow(); }
+function brSelect(which) {
+  _brSel = new Set(Object.keys(_brRedo).filter(id => which === 'all' || _brRedo[id] === which));
+  brSelShow();
+}
+function brSelShow() {
+  document.querySelectorAll('#br-body [data-brsel]').forEach(el => { el.checked = _brSel.has(el.dataset.brsel); });
+  const b = document.getElementById('br-bulk-go');
+  if (!b) return;
+  b.disabled = !_brSel.size;
+  b.textContent = _brSel.size ? 'Research ' + _brSel.size + ' again' : 'Research again';
+}
+async function brRedoMany() {
+  const ids = [..._brSel];
+  if (!ids.length) return;
+  if (!confirm('Research ' + plural(ids.length, 'company', 'companies') + ' again? Waiting drafts to them are rejected. Approved and sent emails stay.' +
+    (_brPerDay ? ' Sellbird researches up to ' + _brPerDay + ' a day.' : ''))) return;
+  const b = document.getElementById('br-bulk-go');
+  if (b) b.disabled = true;
+  const r = await evPost('/api/brand-research', {action: 'retry_many', company_ids: ids});
+  showToast((r && r.message) || 'That did not work.', r && r.success ? 'success' : 'error');
+  if (r && r.success) { _brSel.clear(); await loadBrandResearch(); }
+  brSelShow();
 }
 async function brAct(body, ask) {
   if (ask && !confirm(ask)) return;
@@ -442,6 +486,8 @@ css.write_text(css.read_text(encoding="utf-8") + '''
 #br-body .br-row{margin-top:8px}
 .br-old{display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap;border:1px solid var(--line,#2a2f36);border-radius:8px;padding:10px 12px;margin:8px 0}
 .br-co .br-facts{margin:8px 0}
+.br-bulk{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:8px 0}
+#br-bulk-go{margin-left:auto}
 .br-pic{margin:12px 0}
 .br-pic img{display:block;width:260px;max-width:100%;height:auto;border:1px solid var(--line,#2a2f36);border-radius:10px;margin-bottom:6px}
 .br-details{margin:8px 0}

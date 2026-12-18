@@ -1388,6 +1388,13 @@ async def retry(state, company_id: str) -> int:
     return await _exec(state, "UPDATE brand_research SET status='new', tries=0, reason='' WHERE company_id=?", (company_id,))
 
 
+async def retry_many(state, company_ids) -> tuple[int, int]:
+    """Research several companies again. Returns (back in line, left alone)."""
+    ids = list(dict.fromkeys(str(i) for i in company_ids if i))
+    done = sum([await retry(state, i) for i in ids])
+    return done, len(ids) - done
+
+
 async def redo_outdated(state) -> int:
     """Research again what an older version of this prepared and nobody has approved, and the companies
     it skipped under a rule that is now off."""

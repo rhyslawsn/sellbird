@@ -400,6 +400,21 @@ def test_work_from_an_older_version_is_redone(home, monkeypatch):
     asyncio.run(go())
 
 
+def test_several_companies_are_researched_again_at_once(home, monkeypatch):
+    async def go():
+        state, cid, ids = await setup(home)
+        await research(state, Brain(), Site(), monkeypatch)
+        [old] = await write(state, Brain())
+        assert await br.retry_many(state, [cid, cid, "nobody", ""]) == (1, 1)
+        assert (await br._rows(state, "SELECT status FROM outbox WHERE id=?", (old["id"],)))[0]["status"] == "rejected"
+        assert (await state.get_prospect(ids[0])).status == "new"
+        assert await br.retry_many(state, [cid]) == (0, 1)        # in line already
+        assert await research(state, Brain(), Site(), monkeypatch) == {"ready": 1}
+        await state.approve_outbox((await write(state, Brain()))[0]["id"])
+        assert await br.retry_many(state, [cid]) == (0, 1)        # approved by the owner: left alone
+    asyncio.run(go())
+
+
 def test_the_second_email_has_its_own_picture(home, monkeypatch):
     async def go():
         state, cid, ids = await setup(home)
