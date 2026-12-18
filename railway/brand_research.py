@@ -638,7 +638,8 @@ From the sources below, work out:
 - news: one recent, concrete thing about this brand or this product (an award, a launch, a new stockist).
   Not about another product or a brand they also sell. The date must be written in the source; nothing
   older than a year. null if there is none.
-- picture: the number of the picture that shows this product, or null.
+- picture: the number of the picture that shows this product, or null. Prefer one of the product alone, as
+  a shop would show it, over one with people, hands, food or several products.
 
 For product, uses and news give the source number and a short quote copied word for word from that source.
 If a source doesn't say it, leave it null. Guessing is worse than null.

@@ -317,6 +317,8 @@ function brDraft(it) {
 // var, not let: the page can open on Campaigns before this line has run.
 var _brPics = {};
 async function brPictures() {
+  // A company researched again gets a new picture, so none is kept for more than a minute.
+  if (Date.now() - (_brPics._at || 0) > 60000) _brPics = {_at: Date.now()};
   for (const img of document.querySelectorAll('img[data-brpic]:not([src])')) {
     const id = img.dataset.brpic;
     if (!_brPics[id]) {
