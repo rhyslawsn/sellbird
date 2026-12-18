@@ -110,7 +110,7 @@ OPTIONS: dict[str, dict] = {
     "research_site_reach": {
         "type": "int", "default": 0, "min": 0, "max": 1000000000, "env": "SELLBIRD_RESEARCH_SITE_REACH",
         "label": "Views your recipes get each month",
-        "help": "Opens each first email: \"Our recipes got over 50,000 views last month\". Keep it to a number you can back up. 0 leaves it out.",
+        "help": "Opens each first email: \"Our recipes got over 50,000 views last month\". Only used while your site doesn't send its own number (Data sources, Your site). 0 leaves it out.",
     },
     "research_greeting": {
         "type": "text", "default": "Ciao", "env": "SELLBIRD_RESEARCH_GREETING",

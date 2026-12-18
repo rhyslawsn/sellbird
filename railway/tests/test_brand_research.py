@@ -93,6 +93,9 @@ class Site:
     async def __aexit__(self, *a):
         return None
 
+    async def tools(self):
+        return ["match_recipes"]
+
     async def call(self, tool, args, timeout=60.0):
         self.calls.append((tool, args))
         if tool == self.fail:
@@ -785,10 +788,10 @@ def test_reach_comes_from_the_site_and_old_drafts_are_redone(home, monkeypatch):
 
 def test_first_emails_open_on_the_owners_own_figure(home, monkeypatch):
     d = {**DOSSIER, "group": {"views": 4300, "recipes": 150, "growing": True}}
-    assert br._to_write(d)["site"] == 0 and "views" not in br._facts_text(br._to_write(d), "shown")
+    assert "views" not in br._facts_text(br._to_write(d, 0), "shown")
     monkeypatch.setenv("SELLBIRD_RESEARCH_SITE_REACH", "90000")
-    assert br._to_write({**d, "event": EVENT})["site"] == 0        # the campaign has its own figure
-    site = br._to_write(d)
+    assert br._to_write({**d, "event": EVENT}, 90000)["site"] == 0        # the campaign has its own figure
+    site = br._to_write(d, 90000)
     facts = br._facts_text(site, "shown")
     text = ("Ciao Sam,\n\nOur recipes got over 90,000 views last month, and some of them would pair really well with Estate Pinot Noir. "
             "Here's how it could look on our mushroom chicken rigatoni:\n\n[mockup]\n\nPeople would see it right as they decide what to pour. "
@@ -807,6 +810,55 @@ def test_first_emails_open_on_the_owners_own_figure(home, monkeypatch):
         prompt = next(p for t, p in brain.prompts if t == "researched_email")
         assert "Our recipes got over 90,000 views last month, and some of them would pair really well with" in prompt
         assert 'starts "People come to' not in prompt and "45 to 80 words" in prompt and "90,000" in row["body"]
+    asyncio.run(go())
+
+
+def test_your_numbers_come_from_your_site(home, monkeypatch):
+    class Reach(Site):
+        offers, recipes = True, 120000
+
+        async def tools(self):
+            return ["match_recipes"] + (["get_reach"] if self.offers else [])
+
+        async def call(self, tool, args, timeout=60.0):
+            if tool != "get_reach":
+                return await super().call(tool, args, timeout)
+            self.calls.append((tool, args))
+            if self.fail == tool:
+                raise br.SourceError("get_reach: down")
+            return {"metrics": [{"id": "recipes", "label": "All recipe pages", "unit": "views", "value": self.recipes},
+                                {"id": "pairings", "label": "Drink pairing", "unit": "views", "value": None}, "junk"]}, None
+
+    async def age(state, **by):
+        saved = await br.reach(state)
+        for k, days in by.items():
+            saved[k] = (br._now() - br.timedelta(days=days)).isoformat()
+        await state.set_setting(br.REACH_KEY, json.dumps(saved))
+
+    async def go():
+        state, _, _ = await setup(home)
+        monkeypatch.setenv("SELLBIRD_RESEARCH_SITE_REACH", "50000")
+        site = Reach()
+        monkeypatch.setattr(br, "Source", lambda: site)
+        site.offers = False
+        assert not (await br.sync_reach(state))["ok"] and await br.site_views(state) == 50000    # yours, until the site has its own
+        site.offers = True
+        assert await br.sync_reach(state) == {}                 # not again within the hour
+        assert (await br.sync_reach(state, force=True))["message"] == "Read 1 of 2 numbers from your site."
+        assert await br.site_views(state) == 120000
+        assert await br.sync_reach(state) == {}                 # once a day
+        await age(state, tried=2)
+        site.recipes = 40000
+        assert (await br.sync_reach(state))["ok"]
+        assert [m["was"] for m in (await br.overview(state))["reach"]["metrics"]] == [120000, None]    # a big fall is flagged
+        assert await br.site_views(state) == 40000
+        site.fail = "get_reach"
+        assert not (await br.sync_reach(state, force=True))["ok"] and await br.site_views(state) == 40000
+        await age(state, read=8)
+        assert await br.site_views(state) == 0                  # too old to say
+        site.fail, site.recipes = "", None
+        await br.sync_reach(state, force=True)
+        assert await br.site_views(state) == 0                  # the site can't tell right now
     asyncio.run(go())
 
 

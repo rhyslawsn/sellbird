@@ -107,7 +107,7 @@ async function dsTags() {
     if (el) { el.textContent = text; el.className = 'tag ' + (tone || ''); el.hidden = false; }
   };
   if (br) {
-    set('ds-site', br.problem ? 'Problem' : br.connected ? 'Connected' : 'Not connected', br.connected && !br.problem ? 'good' : 'wait');
+    set('ds-site', br.problem ? 'Problem' : ((br.reach || {}).metrics || []).some(m => m.was) ? 'Numbers fell' : br.connected ? 'Connected' : 'Not connected', br.connected && !br.problem && !((br.reach || {}).metrics || []).some(m => m.was) ? 'good' : 'wait');
     const n = br.clients ? br.clients.split('\n').length : 0;
     set('ds-clients', br.clients_proposed ? 'To check' : n ? n + ' saved' : 'None yet', br.clients_proposed ? 'wait' : n ? 'good' : '');
   }

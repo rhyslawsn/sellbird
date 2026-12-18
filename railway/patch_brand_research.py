@@ -204,6 +204,9 @@ async def brand_research_action(request: Request):
             result = await brand_research.test_connection()
             await state.set_setting("brand_research_problem", "" if result["ok"] else result["message"])
             return {"success": result["ok"], "message": result["message"]}
+        if action == "reach":
+            result = await brand_research.sync_reach(state, force=True)
+            return {"success": result["ok"], "message": result["message"]}
         if action == "clients":
             n = await brand_research.save_clients(state, str(body.get("text", ""))[:20000])
             return {"success": True, "message": f"Saved {n} past client(s)."}
@@ -385,6 +388,7 @@ async function loadBrandResearch(how) {
     '<label class="form-label" for="br-url">MCP address</label><input class="form-input" id="br-url" placeholder="https://api.example.com/mcp" value="' + escHtml(d.url || '') + '">' +
     '<label class="form-label" for="br-key">Key</label><input class="form-input" id="br-key" type="password" autocomplete="off" placeholder="' + (d.key_set ? 'Saved. Type a new one to replace it' : 'A read-only key for this server') + '">' +
     '<div class="btn-group br-row"><button class="btn btn-primary btn-sm" onclick="brConnect()">Save and test</button></div>';
+  const numbers = brNumbers(d.reach || {}, d.connected);
   const clients = '<p class="desc">One per line: Name | category | what you did for them. Names can be used in emails. Add | performed well to a client whose campaign did. Leave out numbers: ad views come live from your site, with bots left out.</p>' +
     (d.clients_proposed ? '<div class="banner wait">' + icon('alert') + '<div><b>Your agent proposed this list</b><p>Check it, then save it.</p></div></div>' : '') +
     '<textarea class="form-input" id="br-clients" rows="8" placeholder="Example Winery | wine | pairing placement">' + escHtml(d.clients_proposed || d.clients || '') + '</textarea>' +
@@ -416,7 +420,7 @@ async function loadBrandResearch(how) {
   const name = {shown: 'Mockup in the email', offered: 'Mockup offered', none: 'No mockup'};
   const split = (d.picture_results || []).length ? '<p class="desc">Replies so far: ' + d.picture_results.map(p =>
     escHtml(name[p.picture] || p.picture) + ', ' + p.replied + ' of ' + p.sent).join('; ') + '.</p>' : '';
-  brDraw(site, connect);
+  brDraw(site, connect + numbers);
   brDraw(people, clients);
   const nClients = d.clients ? d.clients.split('\n').length : 0;
   const manage = '<p class="desc">' + (nClients ? plural(nClients, 'past client', 'past clients') + ' saved' : 'No past clients saved') +
@@ -453,6 +457,25 @@ async function brRedoMany() {
   if (r && r.success) { _brSel.clear(); await loadBrandResearch(); }
   brSelShow();
 }
+// What your site says about its own reach. Read every day, so nobody types these in.
+function brNumbers(r, connected) {
+  if (!connected) return '';
+  const rows = r.metrics || [], fell = rows.filter(m => m.was);
+  const when = r.read ? new Date(r.read).toLocaleDateString(undefined, {month: 'short', day: 'numeric'}) : '';
+  const show = m => m.value === null || m.value === undefined ? '<span class="hint">No number right now</span>'
+    : escHtml(Number(m.value).toLocaleString() + (m.unit === 'percent' ? '%' : '+ ' + m.unit)) +
+      (m.countedOn ? ' <span class="hint">counted by hand ' + escHtml(m.countedOn) + '</span>' : '') +
+      (m.was ? ' <span class="tag wait">was ' + escHtml(Number(m.was).toLocaleString()) + '</span>' : '');
+  return '<div class="subhead">Your numbers</div>' +
+    (rows.length
+      ? '<p class="desc">Last 28 days, read ' + escHtml(when) + '. Emails use the recipe views' + (r.fresh ? '' : ', but not now: these are over a week old') + '.</p>' +
+        (fell.length ? '<div class="banner wait">' + icon('alert') + '<div><b>' + plural(fell.length, 'number', 'numbers') + ' fell by more than half</b><p>Check ' +
+          escHtml(fell.map(m => m.label).join(', ')) + '.</p></div></div>' : '') +
+        '<div class="desk-context br-numbers">' + rows.map(m => '<div class="k">' + escHtml(m.label) + '</div><div class="v">' + show(m) + '</div>').join('') + '</div>'
+      : '') +
+    (r.problem ? '<p class="desc">' + escHtml(r.problem) + '</p>' : '') +
+    '<div class="btn-group br-row"><button class="btn btn-secondary btn-sm" onclick="brAct({action: \'reach\'})">Read numbers now</button></div>';
+}
 async function brAct(body, ask) {
   if (ask && !confirm(ask)) return;
   const r = await evPost('/api/brand-research', body);
@@ -487,6 +510,7 @@ css.write_text(css.read_text(encoding="utf-8") + '''
 #br-body .br-row{margin-top:8px}
 .br-old{display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap;border:1px solid var(--line,#2a2f36);border-radius:8px;padding:10px 12px;margin:8px 0}
 .br-co .br-facts{margin:8px 0}
+.br-numbers{margin:8px 0}
 .br-bulk{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:8px 0}
 #br-bulk-go{margin-left:auto}
 .br-pic{margin:12px 0}

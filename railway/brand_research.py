@@ -233,6 +233,76 @@ class Source:
         return (data if isinstance(data, dict) else {}), image
 
 
+# --- your numbers ------------------------------------------------------------------------
+
+REACH_KEY = "brand_research_reach"
+REACH_TOOL = "get_reach"
+REACH_STALE_DAYS = 7  # an older number is left out of emails
+REACH_FELL = 0.5  # a number under half of the last one is worth a look
+
+
+async def reach(state) -> dict:
+    """{"read": when, "metrics": [{id, label, unit, value, countedOn, was}]} as your site last sent it, or {}."""
+    try:
+        saved = json.loads(await state.get_setting(REACH_KEY, "") or "{}")
+    except ValueError:
+        saved = {}
+    return saved if isinstance(saved, dict) else {}
+
+
+def _reach_fresh(saved: dict) -> bool:
+    try:
+        return _now() - datetime.fromisoformat(saved["read"]) < timedelta(days=REACH_STALE_DAYS)
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+async def sync_reach(state, force: bool = False) -> dict:
+    """Read your numbers from your site, once a day. {"ok", "message"}; {} when it isn't time yet."""
+    saved = await reach(state)
+    if not force:
+        try:
+            if _now() - datetime.fromisoformat(saved["tried"]) < timedelta(hours=1 if saved.get("problem") else 24):
+                return {}
+        except (KeyError, TypeError, ValueError):
+            pass
+    tried, problem, rows = _now().isoformat(), "", []
+    try:
+        async with Source() as site:
+            if REACH_TOOL not in await site.tools():
+                problem = "Your site doesn't send its numbers yet."
+            else:
+                data, _ = await site.call(REACH_TOOL, {}, timeout=120)
+                rows = [m for m in data.get("metrics") or [] if isinstance(m, dict) and m.get("id") and m.get("label")]
+                problem = "" if rows else "Your site sent no numbers."
+    except SourceError as e:
+        problem = str(e)
+    if problem:
+        await state.set_setting(REACH_KEY, json.dumps({**saved, "tried": tried, "problem": problem}))
+        return {"ok": False, "message": problem}
+    before = {m["id"]: m.get("value") for m in saved.get("metrics") or []}
+    metrics = []
+    for m in rows[:40]:
+        value = m.get("value")
+        value = int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else None
+        was = before.get(m["id"])
+        metrics.append({"id": str(m["id"])[:40], "label": _clean(str(m["label"]))[:80], "unit": str(m.get("unit") or "")[:20],
+                        "value": value, "countedOn": str(m.get("countedOn") or "")[:10],
+                        "was": was if was and (value or 0) < was * REACH_FELL else None})
+    await state.set_setting(REACH_KEY, json.dumps({"read": tried, "tried": tried, "problem": "", "metrics": metrics}))
+    return {"ok": True, "message": f"Read {sum(m['value'] is not None for m in metrics)} of {len(metrics)} numbers from your site."}
+
+
+async def site_views(state) -> int:
+    """Views all your recipes get in a month, as an email may say it. 0: say nothing."""
+    saved = await reach(state)
+    if not saved.get("metrics"):
+        return int(_opt("research_site_reach") or 0)  # your site has never sent any
+    if not _reach_fresh(saved):
+        return 0
+    return next((m["value"] or 0 for m in saved["metrics"] if m["id"] == "recipes"), 0)
+
+
 async def test_connection() -> dict:
     """For the dashboard's Test button."""
     try:
@@ -893,6 +963,7 @@ async def run(brain, state, config, env) -> dict:
         return {}
     if not connected():
         return {"waiting": "connect your site under Set up, Data sources"}
+    await sync_reach(state)
     await park_skipped(state)
     await redo_outdated(state)
     await redo_without_reach(state)
@@ -1022,10 +1093,9 @@ def _timing(d: dict) -> str:
     return f"It goes live {_feature_date(d)}" + (f", and we're confirming partners until {_day(closes)}." if closes else ".")
 
 
-def _to_write(d: dict) -> dict:
-    """The dossier as the Writer sees it. The only reach it may quote is the one the owner set for the whole
-    site: the matching recipes' own total is for the reviewer, since one busy page can make up most of it."""
-    return {**d, "site": 0 if d.get("event") else int(_opt("research_site_reach") or 0)}
+def _to_write(d: dict, views: int) -> dict:
+    """The dossier as the Writer sees it. The only reach it may quote is the whole site's (site_views): the matching recipes' own total is for the reviewer, since one busy page can make up most of it."""
+    return {**d, "site": 0 if d.get("event") else views}
 
 
 def _facts_text(d: dict, mode: str) -> str:
@@ -1179,7 +1249,7 @@ async def write_sequence(writer, prospect, length: int) -> list[dict] | None:
     if not entry or entry["status"] != "ready":
         return None
     from sellbird.untrusted import UNTRUSTED_RULE, fence
-    d, config = _to_write(entry["dossier"]), writer.config
+    d, config = _to_write(entry["dossier"], await site_views(writer.state)), writer.config
     has_picture = bool(entry["mockup"]) and mockup_path(prospect.company_id).is_file()
     mode = picture_mode(prospect.id, has_picture, config.channels.email.provider)
     facts = _facts_text(d, mode)
@@ -1463,6 +1533,7 @@ async def overview(state, config=None) -> dict:
     return {
         "connected": connected(), "url": source_url(), "key_set": bool(source_token()),
         "problem": await state.get_setting("brand_research_problem", ""),
+        "reach": {**(saved := await reach(state)), "fresh": _reach_fresh(saved)},
         "totals": totals, "today": await done_today(state), "waiting": len(await _waiting(state, config)),
         "old_drafts": len(await _rows(state, _OLD_DRAFTS)),
         "clients": clients_text(await get_clients(state)),
