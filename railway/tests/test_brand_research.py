@@ -743,3 +743,41 @@ def test_performed_well_is_the_owners_word():
         "We've partnered with Quiet Co in a similar project.", "We've partnered with Bragging Co in a similar project."]
     assert br.parse_clients(br.clients_text(rows)) == rows
     assert "22,000 ad views" in br.client_line({**rows[0], "views": 22000}) and "very well" not in br.client_line({**rows[0], "views": 22000})
+
+
+REACH = {**EMAILS[0], "body": "Ciao Sam,\n\nWe have a group of recipes that reach over 4,300 home cooks a month and growing, and they'd pair beautifully "
+         "with Estate Pinot Noir. Here's how it could look on one of them, a mushroom chicken rigatoni:\n\n[mockup]\n\nPeople come to us to cook a "
+         "restaurant dish at home, so they'd see it right as they're deciding what to pour. We've partnered with Hilltop Cellars in a "
+         "similar project.\n\nWould you like to see Estate Pinot Noir in front of those cooks?"}
+
+
+@pytest.mark.parametrize("growing,old,new,why", [
+    (True, "", "", None), (False, " and growing", "", None), (False, "", "", "says growing"),
+    (True, "4,300", "9,000", "isn't in the facts"), (True, "over 4,300", "many", "how many home cooks")])
+def test_opens_on_the_reach(home, growing, old, new, why):
+    d = {**DOSSIER, "group": {"people": 4300, "recipes": 150, "growing": growing}}
+    mail = [{**REACH, "body": br._signed(REACH["body"].replace(old, new) if old else REACH["body"], config())}]
+    problems = br.draft_problems(mail, d, br._facts_text(d, "shown"), "shown", greeting="Ciao Sam,")
+    assert problems == [] if why is None else any(why in p for p in problems)
+
+
+def test_reach_comes_from_the_site_and_old_drafts_are_redone(home, monkeypatch):
+    class Newer(Site):
+        async def call(self, tool, args, timeout=60.0):
+            data, image = await super().call(tool, args, timeout)
+            if tool == "match_recipes":
+                data["group"] = {"people": 4300, "recipes": 150, "growing": True} if args.get("group") else None
+            return data, image
+
+    async def go():
+        state, _, _ = await setup(home)
+        await research(state, Brain(), Site(), monkeypatch)
+        assert "group" not in json.loads((await br._rows(state, "SELECT * FROM brand_research"))[0]["dossier_json"])
+        assert await research(state, Brain(), Site(), monkeypatch) == {}        # the site can't say yet: nothing is redone
+        brain = Brain([[REACH, *EMAILS[1:]]])
+        assert await research(state, brain, Newer(), monkeypatch) == {"ready": 1}
+        assert json.loads((await br._rows(state, "SELECT * FROM brand_research"))[0]["dossier_json"])["group"]["people"] == 4300
+        [row] = await write(state, brain)
+        assert "4,300 home cooks a month and growing" in row["body"]
+        assert await research(state, Brain(), Newer(), monkeypatch) == {}
+    asyncio.run(go())

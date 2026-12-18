@@ -47,6 +47,7 @@ VERSION = 5  # stamped on every piece of research
 SKIP_VERSION = 4  # raise it when research finds more than it did: companies skipped before get another look
 READY_VERSION = 5  # raise it when the emails need more from research: unapproved drafts are redone too
 MIN_CLIENT_VIEWS = 1000
+MIN_REACH = 1000  # people a month; a smaller group is no argument
 RECENT_DAYS = 180
 NEWS_MAX_AGE_DAYS = 365
 MIN_IMPRESSIONS = 500  # below this a rise of 200% is a handful of people
@@ -746,13 +747,18 @@ def _pick(items, index):
     return items[index] if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(items) else None
 
 
-async def find_pages(site, terms: list[str]) -> list[dict]:
-    """Pages that suit, busiest first. Each phrase is also asked on its own: together, a quiet page that
+async def find_pages(site, terms: list[str], dossier=None) -> list[dict]:
+    """Pages that suit, busiest first. How many people all of them reach goes in the dossier. Each phrase is also asked on its own: together, a quiet page that
     matches two phrases pushes out a busy one that matches one."""
     found: dict = {}
     asks = [terms, *([t] for t in terms[:6])] if len(terms) > 1 else [terms]
-    for ask in asks:
-        data, _ = await site.call("match_recipes", {"terms": ask, "limit": 20})
+    for n, ask in enumerate(asks):
+        data, _ = await site.call("match_recipes", {"terms": ask, "limit": 20, **({"group": True} if n == 0 else {})})
+        if n == 0 and dossier is not None and "group" in data:  # an older site doesn't have it
+            g = data["group"] or {}
+            people = g.get("people")
+            dossier["group"] = {"people": int(people), "recipes": int(g.get("recipes") or 0), "growing": bool(g.get("growing"))} \
+                if isinstance(people, (int, float)) and people >= MIN_REACH else None
         if data.get("viewsAvailable") is False and int(_opt("research_min_views") or 0) > 0:
             raise SourceError("match_recipes: page visits can't be read right now")
         for m in data.get("recipes") or []:
@@ -799,7 +805,7 @@ async def research(brain, state, company, env, site, clients, features=(), reade
     if need_mockup and not facts["picture"]:
         return "skip", "Their site has no photo of the product to make a mockup with.", dossier, ""
 
-    pages = await find_pages(site, facts["terms"])
+    pages = await find_pages(site, facts["terms"], dossier)
     if not pages:
         return "skip", "None of our pages suit their product.", dossier, ""
     least = int(_opt("research_min_views") or 0)
@@ -888,6 +894,7 @@ async def run(brain, state, config, env) -> dict:
         return {"waiting": "connect your site under Set up, Data sources"}
     await park_skipped(state)
     await redo_outdated(state)
+    await redo_without_reach(state)
     room = min(PER_CYCLE, int(_opt("research_per_day") or 0) - await done_today(state))
     waiting = (await _waiting(state, config))[:max(0, room)]
     counts: dict = {}
@@ -1006,7 +1013,11 @@ def _facts_text(d: dict, mode: str) -> str:
     if d.get("uses"):
         who = "their own site says" if d["uses"].get("own") else "a review or shop listing says, not the brand"
         lines.append(f"- What it goes with ({who}): {d['uses']['text']}")
-    lines.append(f"- Our recipe: {d['page']['dish']}. Nobody's {d['kind']} is next to it yet.")
+    if d.get("group"):
+        g = d["group"]
+        lines.append(f"- Our recipes that suit it: {g['recipes']} of them, reaching over {g['people']:,} home cooks a month in the US and Canada"
+                     + (" and growing." if g["growing"] else ". Not growing right now, so don't say it is."))
+    lines.append(f"- {'One of those recipes' if d.get('group') else 'Our recipe'}: {d['page']['dish']}. Nobody's {d['kind']} is next to it yet.")
     if d.get("why"):
         lines.append(f"- Why they fit: {d['why']}")
     if d.get("event"):
@@ -1093,7 +1104,12 @@ def draft_problems(emails: list[dict], d: dict, facts: str, mode: str, names=(),
                 found.append("mentions an upcoming feature; there is none for them")
             if not body.split("\n\n" + _closing_start(body))[0].rstrip().endswith("?"):
                 found.append("doesn't end on a question")
-            if _SELF_OPENING_RE.match(_first_line(body)):
+            group = d.get("group")
+            if group and f"{group['people']:,}" not in body:
+                found.append(f"leaves out how many home cooks the recipes reach ({group['people']:,} a month)")
+            if not (group and group["growing"]) and re.search(r"\bgrowing\b", body, re.I):
+                found.append("says growing, which the facts don't")
+            if not group and _SELF_OPENING_RE.match(_first_line(body)):
                 found.append('opens with us ("I", "we" or "our"); open with them')
             pictured = re.search(r"mock ?up|mocked", body, re.I)
             if mode == "offered" and not pictured:
@@ -1157,8 +1173,16 @@ async def write_sequence(writer, prospect, length: int) -> list[dict] | None:
                     "Open with the moment the feature is for. ")
                    + "Then, in one sentence, that we're putting together recipes for it: say what they are in plain words "
                      "a cook would use, never the feature's title."
-                   + f"\n  2. One of them is our recipe, and it has no {kind} yet. Then that you think their product would be a lovely match for it")
+                   + f"\n  2. One of them is our recipe, and it has no {kind} yet. Then that you think their product would be a lovely match for it"
+                   + (f". Say too that our recipes like it already reach over {d['group']['people']:,} home cooks a month" + (" and growing" if d["group"]["growing"] else "")
+                      if d.get("group") else ""))
         close = f'It goes live {_feature_date(d)}. Then ask if they would like to see {product} in it.'
+    elif d.get("group"):
+        g = d["group"]
+        opening = (f'What they get. Close to: "We have a group of recipes that reach over {g["people"]:,} home cooks a month'
+                   f'{" and growing" if g["growing"] else ""}, and they\'d pair beautifully with {product}."'
+                   "\n  2. How it could look on one of them: our recipe, with why the two go together in a few words")
+        close = f"Ask if they would like to see {product} in front of those cooks."
     else:
         opening = (f"The empty spot: there is our recipe on our site, and no {kind} next to it yet. Start with \"There's\"."
                    "\n  2. That you think their product would be a lovely match for it, with the reason in a few words")
@@ -1316,7 +1340,7 @@ async def for_outbox(state, items: list[dict]) -> None:
 def view(entry: dict) -> dict:
     d = entry.get("dossier") or {}
     return {"product": d.get("product"), "bestseller": bool(d.get("bestseller")), "uses": d.get("uses"), "news": d.get("news"),
-            "page": d.get("page"), "why": d.get("why", ""), "trend": d.get("trend"), "event": d.get("event"),
+            "page": d.get("page"), "why": d.get("why", ""), "trend": d.get("trend"), "group": d.get("group"), "event": d.get("event"),
             "client": client_line(d.get("client") or {}), "second": d.get("second"), "mockup_problem": d.get("mockup_problem", "")}
 
 
@@ -1356,6 +1380,23 @@ async def redo_outdated(state) -> int:
         if old or freed:
             n += await retry(state, r["company_id"])
     return n
+
+
+async def redo_without_reach(state) -> int:
+    """Unapproved work from before your site could say how many people the matching recipes reach is done
+    again, once the site can."""
+    old = [r["company_id"] for r in await _rows(state, "SELECT company_id, dossier_json FROM brand_research WHERE status='ready'")
+           if "group" not in json.loads(r["dossier_json"] or "{}")]
+    if not old:
+        return 0
+    try:
+        async with Source() as site:
+            data, _ = await site.call("match_recipes", {"terms": ["chicken"], "limit": 1, "group": True})
+    except SourceError:
+        return 0
+    if "group" not in data:
+        return 0
+    return sum([await retry(state, company_id) for company_id in old])
 
 
 _OLD_DRAFTS = """SELECT o.id, o.prospect_id FROM outbox o JOIN prospects p ON p.id=o.prospect_id
