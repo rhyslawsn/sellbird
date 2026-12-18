@@ -647,8 +647,15 @@ async def planned_features(state, soonest: int = 10, latest: int = 150) -> list[
         if closes not in ("", "now") and closes < (today + timedelta(days=2)).isoformat():
             continue  # booking has closed, or will before they can answer
         if soonest <= days <= latest:
-            out.append({"name": ev["name"], "date": use["date"], "keywords": use["keywords"], "angle": use["angle"],
-                        "status": ev["status"], "deadline": closes, "searches": searches(ev["demand"], today)})
+            name, found = ev["name"], searches(ev["demand"], today)
+            part = re.match(r"\s*\w+\s*\(([^)]+)\)", ev["status"] or "")
+            if part and part.group(1).strip().lower() in name.lower():
+                # "Planned (Super Bowl)" on a shared feature: only that half may be promised.
+                name = part.group(1).strip()
+                own = set(re.findall(r"[a-z]{4,}", name.lower()))
+                found = [s for s in found if own & set(re.findall(r"[a-z]{4,}", s["term"].lower()))]
+            out.append({"name": name, "date": use["date"], "keywords": use["keywords"], "angle": use["angle"],
+                        "status": ev["status"], "deadline": closes, "searches": found})
     return out
 
 
@@ -675,6 +682,12 @@ def searches(text: str, today: date | None = None) -> list[dict]:
             if count >= 1000 and 0 < ago <= 12 and (best is None or count > best["count"]):
                 best = {"term": m.group(1).strip(), "count": count, "where": where,
                         "when": f"last {_MONTHS[at.month - 1].capitalize()}" if ago < 12 else f"in {at:%B %Y}"}
+        if best is None:  # "'super bowl food' 246K and 'easter dinner' 135K in Feb 2026": one month for both
+            lone = re.match(r"\s*(?:had|hit|:)?\s*([\d][\d.,]*\s?[KM])\b(?=\s*(?:and|,|&))", part, re.I)
+            month = lone and re.search(rf"\bin\s+{_MON}\.?\s+20\d\d", re.split(r";|\.\s", text[m.end():])[0], re.I)
+            if month:
+                found = searches(f"'{m.group(1)}' {lone.group(1)} {month.group(0)}", today)
+                best = {**found[0], "where": where} if found else None
         if best:
             out.append(best)
     return out

@@ -822,3 +822,23 @@ def test_the_deadline_is_kept_word_for_word(home):
     ok, loose = ([{**CAMPAIGN, "body": br._signed(b, config())}] for b in (body, CAMPAIGN["body"]))
     assert br.draft_problems(ok, d, facts, "shown", greeting="Ciao Sam,") == []
     assert any("word for word" in p for p in br.draft_problems(loose, d, facts, "shown", greeting="Ciao Sam,"))
+
+
+def test_only_the_planned_half_of_a_shared_feature(home):
+    from datetime import date
+
+    from sellbird import event_campaigns as ec
+    text = "'super bowl food' 246K and 'valentines day dinner' 135K in Feb 2026; 'lent recipes' 27.1K. [Search demand (Google, US + Canada)]"
+    got = ec.searches(text, date(2026, 12, 17))
+    assert [(g["term"], g["count"], g["when"]) for g in got] == [
+        ("super bowl food", 246000, "last February"), ("valentines day dinner", 135000, "last February")]
+
+    async def go():
+        year = br._now().year - (br._now().month <= 2)
+        sheet = calendar("Planned (Super Bowl)").replace("Date Night", "Game Day or Date Night: Super Bowl and Valentine's")
+        sheet = sheet.replace("'valentines day dinner' had 49.5K searches in Jan", "'super bowl food' had 246K searches in Feb %d; 'valentines day dinner' had 49.5K searches in Jan" % year)
+        state, _, _ = await setup(home)
+        await ec.add_source(state, "csv", name="c", csv_text=sheet)
+        [f] = await ec.planned_features(state)
+        assert f["name"] == "Super Bowl" and [s["term"] for s in f["searches"]] == ["super bowl food"]
+    asyncio.run(go())
