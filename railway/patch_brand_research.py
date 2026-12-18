@@ -299,7 +299,7 @@ function brFacts(r) {
     row('Why', escHtml(r.why || '')) +
     row('News', r.news ? escHtml((r.news.date ? r.news.date + ': ' : '') + r.news.text) + src(r.news) : '') +
     row('Interest', t.usable ? 'Shown ' + escHtml(String(t.percent)) + '% more on Google in four weeks' : '') +
-    row('Reach', r.group ? escHtml(Number(r.group.people).toLocaleString() + '+ people a month across ' + r.group.recipes + ' recipes' + (r.group.growing ? ', growing' : '')) : '') +
+    row('Reach', r.group ? escHtml(Number(r.group.views).toLocaleString() + '+ views a month across ' + r.group.recipes + ' recipes' + (r.group.growing ? ', growing' : '')) : '') +
     row('Campaign', r.event ? escHtml(r.event.name + ', live ' + r.event.date) : '') +
     row('Email 2', r.second ? '<a href="' + safeHref(r.second.url) + '" target="_blank" rel="noopener noreferrer">' + escHtml(r.second.title) + '</a>' : '') +
     row('Past client', escHtml(r.client || '')) +
