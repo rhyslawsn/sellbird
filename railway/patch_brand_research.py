@@ -160,7 +160,7 @@ sub(D, '            "signals": signals.get(p.get("company_id"), {}),\n        }\
     return items
 ''')
 sub(D, '@app.get("/api/event-campaigns")\n', '''_BR_OPTIONS = ("research_required", "research_require_hook", "research_require_mockup", "research_min_views", "research_per_day",
-               "research_min_reach", "research_site_reach",
+               "research_site_reach",
                "mockup_share", "research_greeting", "research_sign_off", "research_site_line", "research_source_url")
 
 
