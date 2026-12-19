@@ -964,7 +964,7 @@ def test_a_campaign_is_pitched_with_a_recipe_from_its_own_page(home, monkeypatch
         await br.redo_outdated(state)
         assert (await br._rows(state, "SELECT status FROM brand_research"))[0]["status"] == "ready"
         # Research from before the page was read is done again.
-        d["event"].pop("page")
+        d["event"].pop("page"), d["event"].pop("known")
         await br._exec(state, "UPDATE brand_research SET dossier_json=?", (json.dumps(d),))
         assert await br.redo_outdated(state) == 1
 
@@ -1010,3 +1010,71 @@ def test_a_campaign_whose_page_is_up_is_not_called_upcoming(home):
     ok, old = ([{**CAMPAIGN, "body": br._signed(b, config())}] for b in (body, CAMPAIGN["body"]))
     assert br.draft_problems(ok, d, facts, "shown", greeting="Ciao Sam,") == []
     assert any("still coming" in p for p in br.draft_problems(old, d, facts, "shown", greeting="Ciao Sam,"))
+
+
+def workbook(brands="wine; chocolate", link=""):
+    """A workbook that plans campaigns by ID, with a first tab that mixes two of them in one row."""
+    import io
+
+    from openpyxl import Workbook
+    when, last = br._now() + br.timedelta(days=40), br._now().year - (br._now().month <= 2)
+    book = Workbook()
+    sheets = {
+        "Calendar": [["Month", "Hero feature", "Feature window", "Sponsorship categories", "Status"],
+                     ["Soon", "Date Night or Game Day", f"{when:%b %d, %Y}", "wine; hot sauce", "Planned"]],
+        "Features": [[], ["", "All features"], ["", "ID", "Title", "Editorial angle", "Search demand", "Brand partners & categories", "Target publish", "Status"],
+                     ["", "W1", "Date Night", "dinners for two", f"'valentines day dinner' had 135K searches in Feb {last}.", brands, when, "Planned"],
+                     ["", "W2", "Big Match", "snacks", "", "hot sauce; dips", when, "Suggestion"]],
+        "Plan": [["", "Date", "Channel", "Feature", "Content", "Recipes and details", "Potential ad placements"],
+                 ["", when, "Newsletter", "W1", "Issue", "Roast Duck (Cafe)", "Newsletter feature: cheese"],
+                 ["", when, "Site", "W1", "Publish", link + "Steak Frites (Cafe), Lobster Pasta (Cafe)", "Partnership Link: red wine"],
+                 [], ["", "Recipe bank"], ["", "", "", "Feature", "Dish", "Restaurant", "URL"],
+                 ["", "", "", "W1", "Steak Frites", "Cafe", "https://example.com/cafe/steak-frites"],
+                 ["", "", "", "W1", "Roast Duck", "Cafe", "https://example.com/cafe/roast-duck"],
+                 ["", "", "", "W1, W2", "Lobster Pasta", "Cafe", "https://example.com/cafe/lobster-pasta"]]}
+    for name, rows in sheets.items():
+        tab = book.create_sheet(name)
+        for row in rows:
+            tab.append(row)
+    del book["Sheet"]
+    out = io.BytesIO()
+    book.save(out)
+    return out.getvalue()
+
+
+def test_a_whole_workbook_is_read_and_a_changed_one_redoes_the_drafts(home, monkeypatch):
+    from sellbird import event_campaigns as ec
+    sheet = {"data": workbook()}
+
+    async def fetch(url):
+        return ec.read_workbook(sheet["data"])
+    monkeypatch.setattr(ec, "fetch_workbook", fetch)
+
+    async def go():
+        state, _, _ = await setup(home)
+        src = await ec.add_source(state, "gsheet", url="https://docs.google.com/spreadsheets/d/abc/edit")
+        assert src == {"id": src["id"], "events": 2, "error": ""}
+        [f] = await ec.planned_features(state)                                 # the campaigns tab, not the mixed first one
+        assert f["name"] == "Date Night" and f["keywords"] == "wine; chocolate" and f["searches"][0]["count"] == 135000
+        assert f["plan"]["placements"] == "Partnership Link: red wine"
+        # A newsletter dish isn't on the campaign's page, and a row for two campaigns doesn't say which page it is on.
+        assert [r["recipe"] for r in f["plan"]["recipes"]] == ["cafe/steak-frites"]
+
+        class NoPage(Brain):
+            async def think_json(self, prompt, session_id=None, agent="", task=""):
+                return {"page": None} if task == "campaign_page" else await super().think_json(prompt, session_id, agent, task)
+        monkeypatch.setitem(PAGE, "campaign", ON_PAGE)
+        brain = NoPage()
+        await research(state, brain, Site(), monkeypatch)
+        d = json.loads((await br._rows(state, "SELECT * FROM brand_research"))[0]["dossier_json"])
+        assert d["page"]["recipe"] == "cafe/steak-frites" and d["event"]["page"] is None  # planned, not up yet
+        assert "It goes live" in br._facts_text(d, "shown") and "Partnership Link: red wine" in next(p for t, p in brain.prompts if t == "brand_match")
+        assert await br.redo_outdated(state) == 0
+        sheet["data"] = workbook("hot sauce; dips")
+        await ec.sync(state, force=True)
+        assert await br.redo_outdated(state) == 1                              # it isn't for wine any more
+        sheet["data"] = workbook(link="https://example.com/date-night-food. ")
+        await ec.sync(state, force=True)
+        [f] = await br.feature_pages(NoPage(), state, Site(), await ec.planned_features(state))
+        assert f["on_page"]["url"] == UP["url"] and len(f["on_page"]["recipes"]) == 6
+    asyncio.run(go())

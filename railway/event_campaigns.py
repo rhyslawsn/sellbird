@@ -82,7 +82,7 @@ async def _ensure(db) -> None:
     await db.execute("""CREATE TABLE IF NOT EXISTS event_prospects (
         event_id TEXT, prospect_id TEXT, company_id TEXT DEFAULT '', manual INTEGER DEFAULT 0,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (event_id, prospect_id))""")
-    for col in ("raw_starts", "starts", "demand", "status", "deadline"):  # columns added since the first version
+    for col in ("raw_starts", "starts", "demand", "status", "deadline", "plan_json"):  # columns added since the first version
         try:
             await db.execute(f"ALTER TABLE event_items ADD COLUMN {col} TEXT DEFAULT ''")
         except Exception:
@@ -133,6 +133,105 @@ async def fetch_sheet(url: str) -> str:
         raise ValueError("Google wouldn't share the sheet. In Google Sheets, choose Share, then "
                          "General access: Anyone with the link (Viewer).")
     return text
+
+
+async def fetch_workbook(url: str) -> dict:
+    """Every tab of a Google Sheet as {tab name: rows of text}."""
+    import httpx
+    m = re.search(r"docs\.google\.com/spreadsheets/d/([A-Za-z0-9_-]+)", url or "")
+    if not m:
+        raise ValueError("That isn't a Google Sheet link.")
+    async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
+        r = await client.get(f"https://docs.google.com/spreadsheets/d/{m.group(1)}/export?format=xlsx")
+    if r.status_code != 200 or r.content[:2] != b"PK":
+        raise ValueError("Google wouldn't share the sheet. In Google Sheets, choose Share, then "
+                         "General access: Anyone with the link (Viewer).")
+    if len(r.content) > 10_000_000:
+        raise ValueError("That sheet is over 10 MB.")
+    return read_workbook(r.content)
+
+
+def read_workbook(data: bytes) -> dict:
+    from openpyxl import load_workbook
+
+    def text(v) -> str:
+        if v is None:
+            return ""
+        if isinstance(v, (datetime, date)):
+            return f"{v:%b} {v.day}, {v.year}"
+        return str(int(v)) if isinstance(v, float) and v.is_integer() else str(v)
+    book = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    try:
+        return {ws.title: [[text(v) for v in row[:40]] for row in ws.iter_rows(max_row=1500, values_only=True)] for ws in book.worksheets}
+    finally:
+        book.close()
+
+
+_ID = re.compile(r"[A-Z]{1,5}-?\d{1,4}")
+
+
+def _tables(rows: list[list[str]]):
+    """Each (header, rows) in a tab with a Feature column. A tab can hold several, one under the other."""
+    head, body = None, []
+    for row in rows:
+        names = [c.strip().lower() for c in row]
+        if "feature" in names and sum(bool(n) for n in names) >= 4:
+            if head:
+                yield head, body
+            head, body = names, []
+        elif head and any(names):
+            body.append(row)
+    if head:
+        yield head, body
+
+
+def features_in(tabs: dict) -> tuple[str, dict]:
+    """(the tab that lists the campaigns, {campaign ID: its plan}) for a workbook that plans campaigns by ID:
+    one tab gives each an ID, the others say in a Feature column which campaign a row is for. ("", {}) otherwise."""
+    best, ids = "", []
+    for name, rows in tabs.items():
+        headers, body, _ = _split(rows)
+        at = next((i for i, h in enumerate(headers) if h.strip().lower() == "id"), None)
+        if at is None or not {"event", "date"} <= set(guess_mapping(headers)):
+            continue
+        found = [_cell(r, at) for r in body if _ID.fullmatch(_cell(r, at))]
+        if len(found) > max(len(ids), 1):
+            best, ids = name, found
+    plans: dict = {i: {"url": "", "placements": "", "details": "", "recipes": []} for i in ids}
+    used, banks = False, []
+    for name, rows in tabs.items():
+        for head, body in _tables(rows) if name != best else ():
+            def col(*patterns):
+                return next((i for p in patterns for i, h in enumerate(head) if re.search(p, h)), None)
+            feature, channel, url = head.index("feature"), col(r"^channel$"), col(r"live url", r"^url$")
+            details, places, dish = col(r"recipes and details", r"^details$"), col(r"placement"), col(r"^(dish|recipe)$")
+            for row in body:
+                plan = plans.get(_cell(row, feature))  # a row shared by several campaigns says nothing about one's page
+                if plan is None:
+                    continue
+                used = True
+                if dish is not None and url is not None:
+                    banks.append((plan, _cell(row, dish), _cell(row, col(r"^restaurant$")), _cell(row, url)))
+                elif channel is not None and _cell(row, channel).lower() == "site":
+                    words = _cell(row, details)
+                    plan["placements"] = plan["placements"] or _cell(row, places)[:600]
+                    plan["details"] = (plan["details"] + " " + words).strip()[:6000]
+                    link = re.search(r"https://[\w.-]+/[\w-]+(?![\w/-])", words)
+                    plan["url"] = plan["url"] or (link.group(0) if link else "")
+                elif channel is None and url is not None and _cell(row, url).startswith("https://"):
+                    plan["url"] = _cell(row, url)[:300]
+    for plan, dish, place, url in banks:
+        # The bank also holds dishes meant for the newsletter or social posts: only those its page is planned with count.
+        path = re.fullmatch(r"https://[^/\s]+/([\w.-]+/[\w.-]+)/?", url)
+        if path and dish and dish.lower() in plan["details"].lower() and all(r["recipe"] != path.group(1) for r in plan["recipes"]):
+            plan["recipes"].append({"recipe": path.group(1), "url": url, "title": dish[:120], "restaurant": place[:80], "section": "", "text": place[:80]})
+    return (best, plans) if used else ("", {})
+
+
+def _split(rows: list[list[str]]) -> tuple[list[str], list[list[str]], int | None]:
+    out = io.StringIO()
+    csv.writer(out).writerows(rows)
+    return parse_csv(out.getvalue())
 
 
 def parse_csv(text: str) -> tuple[list[str], list[list[str]], int | None]:
@@ -248,7 +347,7 @@ def _cell(row, idx) -> str:
     return row[idx].strip() if isinstance(idx, int) and 0 <= idx < len(row) else ""
 
 
-def rows_to_events(headers, rows, mapping, year: int | None = None) -> list[dict]:
+def rows_to_events(headers, rows, mapping, year: int | None = None, plans=None, id_col=None) -> list[dict]:
     out = []
     for row in rows:
         name = _cell(row, mapping.get("event"))
@@ -275,6 +374,7 @@ def rows_to_events(headers, rows, mapping, year: int | None = None) -> list[dict
         closes = _cell(row, mapping.get("deadline"))
         ev["deadline"] = "now" if re.match(r"(?i)^(now|asap|immediately|today)\b", closes) else parse_date(closes, year=year)
         ev["row_key"] = re.sub(r"\W+", " ", name.lower()).strip() + "|" + (ev["date"] or raw_date.lower())
+        ev["plan"] = (plans or {}).get(_cell(row, id_col)) or {}
         ev["row_hash"] = row_hash  # the agent's part depends on the fields above, not on demand or status
         out.append(ev)
     return out
@@ -322,8 +422,15 @@ async def read_source(state, sid: str, brain=None) -> dict:
         raise ValueError("No such event source.")
     src = rows[0]
     try:
-        text = await fetch_sheet(src["url"]) if src["kind"] == "gsheet" else src["csv_text"]
-        headers, body, year = parse_csv(text)
+        plans, id_col = {}, None
+        if src["kind"] == "gsheet" and not re.search(r"[#&?]gid=[1-9]", src["url"]):  # no tab chosen in the link: read them all
+            tabs = await fetch_workbook(src["url"])
+            tab, plans = features_in(tabs)
+            headers, body, year = _split(tabs[tab] if tab else next(iter(tabs.values()), []))
+            if tab:
+                id_col = next(i for i, h in enumerate(headers) if h.lower() == "id")
+        else:
+            headers, body, year = parse_csv(await fetch_sheet(src["url"]) if src["kind"] == "gsheet" else src["csv_text"])
         if not headers:
             raise ValueError("The sheet has no rows.")
         mapping = json.loads(src["mapping_json"] or "{}")
@@ -341,7 +448,7 @@ async def read_source(state, sid: str, brain=None) -> dict:
                 mapping[field] = col
         error = "" if ("event" in mapping and "date" in mapping) else \
             "Couldn't tell which columns hold the event and its date. Choose them below."
-        events = rows_to_events(headers, body, mapping, year) if not error else []
+        events = rows_to_events(headers, body, mapping, year, plans, id_col) if not error else []
         await _store_events(state, sid, events)
         await _exec(state, "UPDATE event_sources SET headers_json=?, mapping_json=?, mapping_by=?, last_read=?, "
                     "rows=?, error=? WHERE id=?",
@@ -361,16 +468,16 @@ async def _store_events(state, sid, events) -> None:
         for e in events:
             await db.execute(
                 "INSERT INTO event_items (id, source_id, row_key, present, name, raw_date, date, keywords, lead_days, "
-                "angle, row_hash, updated_at, raw_starts, starts, demand, status, deadline) VALUES (?,?,?,1,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "angle, row_hash, updated_at, raw_starts, starts, demand, status, deadline, plan_json) VALUES (?,?,?,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(source_id, row_key) DO UPDATE SET present=1, name=excluded.name, raw_date=excluded.raw_date, "
                 "date=CASE WHEN excluded.date != '' THEN excluded.date ELSE event_items.date END, "
                 "keywords=excluded.keywords, lead_days=excluded.lead_days, angle=excluded.angle, "
                 "row_hash=excluded.row_hash, updated_at=excluded.updated_at, raw_starts=excluded.raw_starts, "
                 "starts=excluded.starts, demand=excluded.demand, status=excluded.status, "
-                "deadline=excluded.deadline",
+                "deadline=excluded.deadline, plan_json=excluded.plan_json",
                 (_id(), sid, e["row_key"], e["name"], e["raw_date"], e["date"], e["keywords"], e["lead_days"],
                  e["angle"], e["row_hash"], _now().isoformat(), e["raw_starts"], e["starts"],
-                 e["demand"], e["status"], e["deadline"]))
+                 e["demand"], e["status"], e["deadline"], json.dumps(e.get("plan") or {})))
         await db.commit()
     logger.info(f"Event campaigns: {len(keys)} event(s) from source {sid}")
 
@@ -655,7 +762,8 @@ async def planned_features(state, soonest: int = 10, latest: int = 150) -> list[
                 own = set(re.findall(r"[a-z]{4,}", name.lower()))
                 found = [s for s in found if own & set(re.findall(r"[a-z]{4,}", s["term"].lower()))]
             out.append({"name": name, "date": use["date"], "keywords": use["keywords"], "angle": use["angle"],
-                        "status": ev["status"], "deadline": closes, "searches": found})
+                        "status": ev["status"], "deadline": closes, "searches": found,
+                        "plan": json.loads(ev.get("plan_json") or "{}")})
     return out
 
 
