@@ -1498,7 +1498,7 @@ Write {length} email{"s" if length > 1 else ""}. Every one starts with "{greetin
   no lists, no flattery, no "free", no prices or packages, no numbers that aren't in the facts.
 - Never say or suggest their product is already on our site.
 - No sign-off: it is added for you.
-{await writer._feedback_block([prospect.id])}
+{await writer._feedback_block_base([prospect.id])}
 
 Answer as a JSON array of {length}: [{{"subject": "", "body": ""}}]"""
 

@@ -1078,3 +1078,19 @@ def test_a_whole_workbook_is_read_and_a_changed_one_redoes_the_drafts(home, monk
         [f] = await br.feature_pages(NoPage(), state, Site(), await ec.planned_features(state))
         assert f["on_page"]["url"] == UP["url"] and len(f["on_page"]["recipes"]) == 6
     asyncio.run(go())
+
+
+def test_an_event_tag_never_reaches_a_researched_email(home, monkeypatch):
+    from sellbird import event_campaigns as ec
+
+    async def go():
+        state, cid, [pid] = await setup(home)
+        await ec.add_source(state, "csv", name="c", csv_text=calendar("Planned"))
+        [ev] = await ec._rows(state, "SELECT id FROM event_items")
+        await ec._exec(state, "INSERT INTO event_prospects (event_id, prospect_id, company_id) VALUES (?,?,?)", (ev["id"], pid, cid))
+        brain = Brain()
+        await research(state, brain, Site(), monkeypatch)                      # research chose no campaign for them
+        assert await write(state, brain)
+        prompt = next(p for t, p in brain.prompts if t == "researched_email")
+        assert "EVENT THIS CAMPAIGN IS FOR" not in prompt and "Date Night" not in prompt
+    asyncio.run(go())
