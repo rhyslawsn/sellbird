@@ -8,7 +8,8 @@ For each company with someone to email, once:
      names its source and quotes it; code checks the quote is really there and drops it if not.
   3. Ask your own site, over MCP, which of its pages suit the product, how much demand those
      have, and who you've worked with before.
-  4. One agent call picks the page, or none if nothing fits.
+  4. One agent call picks the page, or none if nothing fits. A planned campaign is offered only with
+     a recipe that is on its page on your site, which is read first (feature_pages).
   5. Ask your site for a picture of the product on that page.
 
 A company with no product, no fitting page or no timely reason is skipped, with the reason kept.
@@ -37,6 +38,8 @@ SOURCE_TOOLS = ("match_recipes", "get_recipe_demand", "find_similar_clients", "r
 TOKEN_ENV = "SELLBIRD_SOURCE_MCP_TOKEN"
 CLIENTS_KEY = "past_clients"
 CLIENTS_PROPOSED_KEY = "past_clients_proposed"
+FEATURE_PAGES_KEY = "brand_feature_pages"
+FEATURE_MIN_RECIPES = 5  # fewer links to recipes than this and it isn't a campaign's page
 MAX_TRIES = 3
 FRESH_DAYS = 60
 PER_CYCLE = 4
@@ -773,8 +776,11 @@ async def _ask_page(brain, company, facts, matches, clients, features=()) -> dic
         f"| matched: {', '.join(m.get('matchedTerms') or [])} | views: {m.get('views')}" for i, m in enumerate(matches))
     known = "\n".join(f"[{i}] {c['name']} | {c.get('category') or '?'} | {c.get('work') or ''}"
                       + (f" | {c['views']:,} ad views" if c.get("views") else "") for i, c in enumerate(clients))
-    plans = "\n".join(f"[{i}] {f['name']} | live {f['date']} | for: {f['keywords']} | notes: {f['angle']} | status: {f['status'] or 'planned'}"
-                      for i, f in enumerate(features))
+    plans = "\n\n".join(
+        f"[{i}] {f['name']} | for: {f['keywords']} | notes: {f['angle']} | status: {f['status'] or 'planned'}\n"
+        f"Its page: {f['on_page']['title']}. {f['on_page']['about']}\nRecipes on its page:\n"
+        + "\n".join(f"  ({n}) {r['title']} [{r['section']}] {r['text']}" for n, r in enumerate(f["on_page"]["recipes"]))
+        for i, f in enumerate(features))
     uses = (facts.get("uses") or {}).get("text") or "(nothing found)"
     prompt = f"""Pick where this product belongs on our site.
 
@@ -784,8 +790,8 @@ What it goes with, from their own sources: {uses}
 Our pages:
 {fence(pages, "our pages")}
 
-Our upcoming features:
-{fence(plans or "(none)", "our calendar")}
+Our campaigns, with every recipe on each one's page:
+{fence(plans or "(none)", "our campaigns")}
 
 Past clients:
 {fence(known or "(none)", "past clients")}
@@ -801,16 +807,19 @@ Past clients:
 - why: one short plain reason about the food itself. No claims about the product that aren't above.
 - card, second_card: the line shown beside the product on each page, {CARD_MAX} characters at most, plain
   words, no exclamation mark.
-- feature: look at this before you settle on a page, because a date gives them a reason to answer now, and a
-  fitting feature beats a busier page. The number of an upcoming feature, only when this sort of product is one it is for AND the page
-  you picked would belong in it. If any natural-fit page belongs in a fitting feature, pick that page. When
-  the status says only part of a feature is planned, only that part counts. null when in doubt: a
-  forced link is worse than none.
+- campaign: settle this first, because a date gives them a reason to answer now. Choose a campaign only when
+  this sort of product is one it is for, and one of the recipes on ITS page is a natural fit. Give the
+  campaign's number and the recipe's number in round brackets from that campaign's own list, never one of our other pages.
+  Take the recipe people most expect at that occasion among those that truly suit the product: for a game day, wings,
+  sliders, burgers, dips or nachos before a raw bar or a salad. dish, why and card as below, for that recipe.
+  When the status says only part of a campaign is planned, only that part counts. null when in doubt: a forced link
+  is worse than none. Answer page as well, for the second email.
 - client: the number of the past client most like this brand, or null if none is in a similar line. Among
   equally similar ones, take one with ad views.
 
-Answer as JSON: {{"page": 0 or null, "second": 0 or null, "dish": "", "second_dish": "", "kind": "", "why": "",
-"card": "", "second_card": "", "feature": 0 or null, "client": 0 or null}}"""
+Answer as JSON: {{"campaign": {{"feature": 0, "recipe": 0, "dish": "", "why": "", "card": ""}} or null,
+"page": 0 or null, "second": 0 or null, "dish": "", "second_dish": "", "kind": "", "why": "",
+"card": "", "second_card": "", "client": 0 or null}}"""
     result = await brain.think_json(prompt, session_id="sellbird-research", agent="scout", task="brand_match")
     return result if isinstance(result, dict) else None
 
@@ -839,6 +848,160 @@ async def find_pages(site, terms: list[str], dossier=None) -> list[dict]:
     # A page another brand already sponsors can't be offered, and a mockup needs a photo.
     open_pages = [m for m in found.values() if m.get("imageUrl") and not m.get("currentPairingSponsors")]
     return sorted(open_pages, key=lambda m: -(m.get("views") or 0))
+
+
+# --- a campaign's own page on your site ----------------------------------------------------
+
+async def _own_page(url: str) -> str:
+    """The HTML of a page on your site. A failure stops this cycle: without the page nobody can say what the campaign holds."""
+    import httpx
+    reader = Reader(urlparse(url).hostname or "", "")
+    extra = {"transport": reader._transport} if reader._transport else {}
+    async with httpx.AsyncClient(timeout=25, follow_redirects=True, headers={"User-Agent": _UA}, **extra) as client:
+        r = await reader._get(client, url)
+    if r is None:
+        raise SourceError(f"Couldn't read {url} on your site")
+    return r.text
+
+
+def _same_site(url: str, base: str) -> bool:
+    host = [(urlparse(u).hostname or "").removeprefix("www.") for u in (url, base)]
+    return host[0] == host[1]
+
+
+def parse_feature_page(html: str, url: str) -> dict:
+    """What a campaign's page says: its title, and every recipe it links to with the section it is in."""
+    from bs4 import BeautifulSoup
+    soup = BeautifulSoup(html, "html.parser")
+    names: dict = {}
+    for tag in soup.find_all("script", type="application/ld+json"):
+        try:
+            todo = [json.loads(tag.string or "")]
+        except ValueError:
+            continue
+        while todo:
+            at = todo.pop()
+            if isinstance(at, list):
+                todo += at
+            elif isinstance(at, dict):
+                if isinstance(at.get("url"), str) and isinstance(at.get("name"), str):
+                    names.setdefault(urlparse(at["url"]).path.strip("/"), _clean(at["name"]))
+                todo += [v for v in at.values() if isinstance(v, (dict, list))]
+    title = _clean(soup.title.get_text() if soup.title else "")[:150]
+    about = soup.find("meta", attrs={"name": "description"})
+    for tag in soup(["script", "style", "noscript", "svg", "nav", "header", "footer"]):
+        tag.decompose()
+    section, recipes = "", {}
+    for tag in (soup.find("main") or soup).find_all(["h2", "a"]):
+        if tag.name == "h2":
+            section = _clean(tag.get_text(" "))[:60]
+            continue
+        to = urljoin(url, tag.get("href") or "")
+        path = urlparse(to).path.strip("/")
+        if not tag.get("href") or not _same_site(to, url) or path.count("/") != 1 or path in recipes:
+            continue
+        words = [_clean(w) for w in tag.stripped_strings]
+        if not words:
+            continue  # a hidden link, not a recipe card
+        recipes[path] = {"recipe": path, "url": to.split("#")[0].split("?")[0], "section": section,
+                         "title": names.get(path) or _clean(path.split("/")[1].replace("-", " ")).title(),
+                         "text": " | ".join(w for w in words if w)[:160]}
+    return {"url": url, "title": title, "about": _clean((about.get("content") if about else "") or "")[:300], "recipes": list(recipes.values())}
+
+
+async def _find_feature_page(brain, feature: dict, home: str, home_html: str) -> str:
+    """The page your homepage links to for this campaign, or "" when there is none yet."""
+    from bs4 import BeautifulSoup
+
+    from sellbird.untrusted import UNTRUSTED_RULE, fence
+    links: dict = {}
+    for a in BeautifulSoup(home_html, "html.parser").find_all("a", href=True):
+        to = urljoin(home, a["href"]).split("#")[0].split("?")[0]
+        if _same_site(to, home) and urlparse(to).path.strip("/").count("/") == 0 and urlparse(to).path.strip("/"):
+            links.setdefault(to, _clean(a.get_text(" "))[:80])
+    options = list(links.items())[:150]
+    if not options:
+        return ""
+    listed = "\n".join(f"[{i}] {words or '?'} ({urlparse(to).path})" for i, (to, words) in enumerate(options))
+    prompt = f"""Our site's homepage links to these pages. Which one is the page for this campaign?
+
+Campaign:
+{fence(f"{feature['name']} | notes: {feature['angle']} | searches: " + ", ".join(x["term"] for x in feature.get("searches") or []), "our calendar")}
+
+Pages:
+{fence(listed, "our homepage")}
+{UNTRUSTED_RULE}
+
+Only a page made for this very occasion counts, whatever it is called there. Not a general list of recipes,
+a restaurant or a cuisine. null when none is clearly it.
+Answer as JSON: {{"page": 0 or null}}"""
+    result = await brain.think_json(prompt, session_id="sellbird-research", agent="scout", task="campaign_page")
+    if not isinstance(result, dict):
+        raise SourceError("The agent gave no answer about the campaign's page")
+    found = _pick(options, result.get("page"))
+    return found[0] if found else ""
+
+
+async def feature_pages(brain, state, site, features: list[dict]) -> list[dict]:
+    """The campaigns whose page is up, each with what is on it. The others are left out: until a page
+    exists, nobody can say which recipes a campaign has."""
+    if not features:
+        return []
+    try:
+        known = json.loads(await state.get_setting(FEATURE_PAGES_KEY, "") or "{}")
+    except ValueError:
+        known = {}
+    out, home, home_html, keep = [], "", "", {}
+    for f in features:
+        key = f"{f['name']}|{f['date']}"
+        was = known.get(key) or {}
+        page = parse_feature_page(await _own_page(was["url"]), was["url"]) if was.get("url") else None
+        if page and len(page["recipes"]) < FEATURE_MIN_RECIPES:
+            page, was = None, {}
+        if not page:
+            try:
+                if not was.get("url") and _now() - datetime.fromisoformat(was["checked"]) < timedelta(hours=24):
+                    keep[key] = was
+                    continue
+            except (KeyError, TypeError, ValueError):
+                pass
+            if not home:
+                data, _ = await site.call("match_recipes", {"terms": ["chicken"], "limit": 1})
+                at = urlparse(next((m.get("url") or "" for m in data.get("recipes") or []), ""))
+                if at.scheme != "https" or not at.hostname:
+                    return []
+                home = f"https://{at.hostname}/"
+                home_html = await _own_page(home)
+            url = await _find_feature_page(brain, f, home, home_html)
+            page = parse_feature_page(await _own_page(url), url) if url else None
+            if page and len(page["recipes"]) < FEATURE_MIN_RECIPES:
+                page = None
+            logger.info("Brand research: campaign %s: %s", f["name"], f"its page is {url}, {len(page['recipes'])} recipes" if page
+                        else "no page on your site yet, so it isn't offered to anyone")
+        keep[key] = {"url": page["url"] if page else "", "checked": _now().isoformat()}
+        if page:
+            out.append({**f, "on_page": page})
+    await state.set_setting(FEATURE_PAGES_KEY, json.dumps(keep))
+    return out
+
+
+async def _campaign_choice(site, choice: dict, features) -> tuple[dict, dict, dict] | None:
+    """(campaign, its recipe, what to say), when the agent named a recipe that really is on that campaign's page and is free."""
+    said = choice.get("campaign")
+    feature = _pick(list(features), said.get("feature")) if isinstance(said, dict) else None
+    recipe = _pick(feature["on_page"]["recipes"], said.get("recipe")) if feature else None
+    if not recipe:
+        return None
+    data, _ = await site.call("match_recipes", {"terms": [recipe["title"][:80]], "limit": 20})
+    row = next((m for m in data.get("recipes") or [] if m.get("recipe") == recipe["recipe"]), None)
+    if row and (row.get("currentPairingSponsors") or not row.get("imageUrl")):
+        return None  # taken, or nothing to make a mockup on
+    page = {k: (row or {}).get(k) or recipe.get(k) for k in ("recipe", "url", "title", "restaurant", "views")}
+    page["title"] = recipe["title"]  # as the page writes it, without a menu's asterisks
+    on = feature["on_page"]
+    event = {**{k: v for k, v in feature.items() if k != "on_page"},
+             "page": {"url": on["url"], "title": on["title"], "recipes": len(on["recipes"]), "section": recipe["section"]}}
+    return event, page, said
 
 
 async def _mockup(site, page: dict, heading: str, card: str, photo: str, path) -> str:
@@ -878,17 +1041,24 @@ async def research(brain, state, company, env, site, clients, features=(), reade
         return "skip", "Their site has no photo of the product to make a mockup with.", dossier, ""
 
     pages = await find_pages(site, facts["terms"], dossier)
-    if not pages:
+    if not pages and not features:
         return "skip", "None of our pages suit their product.", dossier, ""
     least = int(_opt("research_min_views") or 0)
     matches = [m for m in pages if (m.get("views") or 0) >= least][:20]
-    if not matches:
+    if not matches and not features:  # a campaign's recipes are offered for the campaign, however quiet they are
         dossier["best_views"] = best = pages[0].get("views") or 0
         return "skip", f"The busiest page that suits their product gets {best} visits a month, under your minimum of {least}.", dossier, ""
     choice = await _ask_page(brain, company, facts, matches, clients, features)
     if choice is None:
         return "retry", "The agent gave no answer.", dossier, ""
     page = _pick(matches, choice.get("page"))
+    campaign = await _campaign_choice(site, choice, features)
+    if campaign:  # their campaign recipe leads; the page that suits them best is the second email's
+        dossier["event"], lead, said = campaign
+        rest = {"second": choice.get("page"), "second_dish": choice.get("dish"), "second_card": choice.get("card")} if page else {}
+        if page and page["recipe"] == lead["recipe"]:
+            rest = {}
+        page, choice = lead, {**choice, **rest, "dish": said.get("dish"), "why": said.get("why"), "card": said.get("card")}
     if page is None:
         return "skip", "None of our pages are a natural fit for their product.", dossier, ""
     keep = ("recipe", "url", "title", "restaurant", "views")
@@ -897,9 +1067,6 @@ async def research(brain, state, company, env, site, clients, features=(), reade
     dossier["why"] = _clean(str(choice.get("why") or ""))[:240]
     dossier["card"] = _card(choice.get("card"))
     dossier["client"] = _pick(clients, choice.get("client"))
-    feature = _pick(list(features), choice.get("feature"))
-    if feature:
-        dossier["event"] = feature
     if not dossier["page"]["dish"] or not dossier["kind"] or (need_mockup and not dossier["card"]):
         return "retry", "The agent's answer was incomplete.", dossier, ""
 
@@ -911,7 +1078,7 @@ async def research(brain, state, company, env, site, clients, features=(), reade
     dossier["trend"] = {"percent": trend.get("changePercent"), "usable": bool(trend.get("usable")) and enough,
                         "reason": trend.get("reason", "") if enough or not trend.get("usable")
                         else f"Too small to mention: shown {shown} times in four weeks."}
-    if _opt("research_require_hook") and not (dossier["trend"]["usable"] or facts["news"] or feature):
+    if _opt("research_require_hook") and not (dossier["trend"]["usable"] or facts["news"] or campaign):
         return "skip", "No timely reason to write: no recent news, rising recipe or upcoming campaign.", dossier, ""
 
     mockup = ""
@@ -925,7 +1092,7 @@ async def research(brain, state, company, env, site, clients, features=(), reade
             dossier["mockup_problem"] = str(e)
         second, card = _pick(matches, choice.get("second")), _card(choice.get("second_card"))
         dish = _dish(str(choice.get("second_dish") or ""))[:120]
-        if mockup and second and second is not page and card and dish:
+        if mockup and second and second["recipe"] != page["recipe"] and card and dish:
             try:  # the second email's picture; without it that email goes out in words alone
                 await _mockup(site, second, name, card, facts["picture"], mockup_path(company.id, 2))
                 dossier["second"] = {**{k: second.get(k) for k in keep}, "dish": dish}
@@ -977,7 +1144,7 @@ async def run(brain, state, config, env) -> dict:
     try:
         async with Source() as site:
             clients = await all_clients(state, site)
-            features = await event_campaigns.planned_features(state)
+            features = await feature_pages(brain, state, site, await event_campaigns.planned_features(state))
             for row in waiting:
                 if brain.paused_reason:
                     break
@@ -1089,6 +1256,9 @@ def _day(iso: str) -> str:
 def _timing(d: dict) -> str:
     """When it goes live and until when they can join, only as the calendar has it."""
     closes = d["event"].get("deadline") or ""
+    if d["event"].get("page"):
+        return "The page is already up" + (", and we're confirming partners now." if closes == "now" else
+                                           f", and we're confirming partners until {_day(closes)}." if closes else ".")
     if closes == "now":
         return f"It goes live {_feature_date(d)}, and we're confirming partners now."
     return f"It goes live {_feature_date(d)}" + (f", and we're confirming partners until {_day(closes)}." if closes else ".")
@@ -1111,7 +1281,11 @@ def _facts_text(d: dict, mode: str) -> str:
         lines.append(f"- Why they fit: {d['why']}")
     if d.get("event"):
         e = d["event"]
-        lines.append(f"- Our upcoming feature, which this recipe is part of: {_dish(e['name'])}. {_timing(d)}")
+        if e.get("page"):
+            lines.append(f"- Our campaign for {_dish(e['name'])}: a page on our site with {e['page']['recipes']} recipes. This recipe is on it"
+                         + (f", under {_dish(e['page']['section'])}" if e["page"].get("section") else "") + f". {_timing(d)}")
+        else:
+            lines.append(f"- Our upcoming feature, which this recipe is part of: {_dish(e['name'])}. {_timing(d)}")
         if e.get("angle"):
             lines.append(f"- Internal notes on the feature, to understand it, never to repeat: {_dish(e['angle'])}")
         for s in e.get("searches") or []:
@@ -1185,12 +1359,14 @@ def draft_problems(emails: list[dict], d: dict, facts: str, mode: str, names=(),
                 found.append("introduces you or describes the company; say why people come instead")
             if client and client["name"].lower() not in body.lower():
                 found.append("leaves out the past client")
-            if event and _feature_date(d) not in body:
+            if event and not event.get("page") and _feature_date(d) not in body:
                 found.append(f"doesn't say when the feature goes live ({_feature_date(d)})")
-            if event and event.get("deadline") and _timing(d).lower() not in body.lower():
+            if event and (event.get("deadline") or event.get("page")) and _timing(d).lower() not in body.lower():
                 found.append(f"changes when they can join; use this word for word: {_timing(d)}")
             if event and event.get("searches") and not any(f"{s['count']:,}" in body for s in event["searches"]):
                 found.append("leaves out the search figure")
+            if event and event.get("page") and re.search(r"\b(putting together|goes live|going live|upcoming)\b", text, re.I):
+                found.append("says the campaign is still coming; its page is already up")
             if not event and re.search(r"\b(goes live|coming up|upcoming|we're putting together|campaign)\b", text, re.I):
                 found.append("mentions an upcoming feature; there is none for them")
             if not body.split("\n\n" + _closing_start(body))[0].rstrip().endswith("?"):
@@ -1263,8 +1439,10 @@ async def write_sequence(writer, prospect, length: int) -> list[dict] | None:
     if d.get("event"):
         opening = (("Open with the search figure, with the searched words in double quotes. " if d["event"].get("searches") else
                     "Open with the moment the feature is for. ")
-                   + "Then, in one sentence, that we're putting together recipes for it: say what they are in plain words "
-                     "a cook would use, never the feature's title."
+                   + ("Then, in one sentence, that we have a page of recipes for it: say what they are in plain words "
+                      if d["event"].get("page") else
+                      "Then, in one sentence, that we're putting together recipes for it: say what they are in plain words ")
+                   + "a cook would use, never the feature's title."
                    + f"\n  2. One of them is our recipe, and it has no {kind} yet. Then that you think their product would be a lovely match for it")
         close = f'"{_timing(d)}", word for word. Then ask if they would like to see {product} in it.'
     else:
@@ -1373,7 +1551,7 @@ async def picture_for(state, item: dict) -> dict | None:
     entry = (await _status_of(state, [rows[0]["company_id"]])).get(rows[0]["company_id"]) or {}
     d = entry.get("dossier") or {}
     event, today = d.get("event") or {}, _now().date().isoformat()
-    if step == 1 and any(day and day != "now" and day < today for day in (event.get("deadline"), event.get("date"))):
+    if step == 1 and any(day and day != "now" and day < today for day in (event.get("deadline"), "" if event.get("page") else event.get("date"))):
         raise ValueError("the campaign date in it has passed; research this company again")
     page = d.get("second" if step == 2 else "page") or {}
     alt = f"Concept: {(d.get('product') or {}).get('name', 'your product')} on our {_dish(page.get('title') or 'recipe')} page"
@@ -1473,7 +1651,9 @@ async def redo_outdated(state) -> int:
         freed = r["status"] == "skip" and (
             (r["reason"].startswith("No timely reason") and not _opt("research_require_hook"))
             or (r["reason"].startswith("The busiest page") and (d.get("best_views") or 0) >= int(_opt("research_min_views") or 0)))
-        if old or freed:
+        # Written before a campaign's page was read first: its recipe may not be in the campaign at all.
+        unread = r["status"] == "ready" and bool(d.get("event")) and not d["event"].get("page")
+        if old or freed or unread:
             n += await retry(state, r["company_id"])
     return n
 

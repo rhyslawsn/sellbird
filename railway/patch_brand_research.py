@@ -311,7 +311,7 @@ function brFacts(r) {
     row('News', r.news ? escHtml((r.news.date ? r.news.date + ': ' : '') + r.news.text) + src(r.news) : '') +
     row('Interest', t.usable ? 'Shown ' + escHtml(String(t.percent)) + '% more on Google in four weeks' : '') +
     row('Reach', r.group ? escHtml(Number(r.group.views).toLocaleString() + '+ views a month across ' + r.group.recipes + ' recipes' + (r.group.growing ? ', growing' : '')) : '') +
-    row('Campaign', r.event ? escHtml(r.event.name + ', live ' + r.event.date + (r.event.deadline ? ', booking ' + (r.event.deadline === 'now' ? 'now' : 'until ' + r.event.deadline) : '')) : '') +
+    row('Campaign', r.event ? (r.event.page && safeHref(r.event.page.url) ? '<a href="' + safeHref(r.event.page.url) + '" target="_blank" rel="noopener noreferrer">' + escHtml(r.event.name) + '</a>' + escHtml(r.event.page.section ? ', under ' + r.event.page.section : '') : escHtml(r.event.name + ', live ' + r.event.date)) + escHtml((r.event.deadline ? ', booking ' + (r.event.deadline === 'now' ? 'now' : 'until ' + r.event.deadline) : '')) : '') +
     row('Email 2', r.second ? '<a href="' + safeHref(r.second.url) + '" target="_blank" rel="noopener noreferrer">' + escHtml(r.second.title) + '</a>' : '') +
     row('Past client', escHtml(r.client || '')) +
     row('Mockup', escHtml(r.mockup_problem || '')) + '</div>';

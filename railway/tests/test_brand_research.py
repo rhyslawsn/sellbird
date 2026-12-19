@@ -3,6 +3,7 @@
 """
 import asyncio
 import json
+import re
 
 import httpx
 import pytest
@@ -26,7 +27,16 @@ BOTTLE = ('<html><head><meta property="og:title" content="Hill Riesling"><meta p
           '</head><body><p>Hill Riesling is crisp and dry, and lovely with spicy noodles.</p></body></html>')
 
 
+OURS = '<html><body><a href="/cafe">Cafe</a><a href="/recipes">All recipes</a><a href="/date-night-food">Dinner for two</a></body></html>'
+DISHES = ("Steak Frites", "Lobster Pasta", "Chocolate Tart", "Oyster Platter", "Duck Breast", "Beef Sliders")
+NIGHT = ('<html><head><title>Date Night Food</title></head><body><nav><a href="/cafe/not-this">Menu</a></nav><main><h2>Mains for two</h2>'
+         + "".join(f'<a href="/cafe/{d.lower().replace(" ", "-")}"><span>Cafe</span><span>{d}</span></a>' for d in DISHES)
+         + '<a href="/cdn-cgi/content"></a><a href="/cafe">Cafe</a><a href="https://other.com/a/b">Elsewhere</a></main></body></html>')
+
+
 def serve(req: httpx.Request) -> httpx.Response:
+    if req.url.host == "example.com":
+        return httpx.Response(200, html=NIGHT if req.url.path == "/date-night-food" else OURS)
     if req.url.path in ("/", "/about"):
         return httpx.Response(200, html=HOME)
     if req.url.path.startswith("/shop-wines"):
@@ -41,7 +51,8 @@ PRODUCT = {
     "news": {"text": "Gold at the Example Wine Awards", "date": NEWS, "source": 1, "quote": "won gold at the Example Wine Awards"}}
 PAGE = {"page": 0, "second": 1, "dish": "a mushroom chicken rigatoni", "second_dish": "a creamy mushroom soup", "kind": "wine",
         "why": "Earthy pinot suits the mushrooms", "card": "Earthy enough for the mushrooms.",
-        "second_card": "A soft red for a creamy soup.", "feature": None, "client": 0}
+        "second_card": "A soft red for a creamy soup.", "campaign": None, "client": 0}
+ON_PAGE = {"feature": 0, "recipe": 0, "dish": "steak frites for two", "why": "A soft red suits steak", "card": "A soft red for steak."}
 EMAILS = [
     {"subject": "a recipe for Estate Pinot Noir", "body": "Ciao Sam,\n\nThere's a mushroom chicken rigatoni on our site, and no wine "
      "next to it yet. I think Estate Pinot Noir would be a lovely match, earthy enough for the mushrooms:\n\n[mockup]\n\n"
@@ -72,6 +83,8 @@ class Brain:
             return PRODUCT
         if task == "brand_match":
             return PAGE
+        if task == "campaign_page":
+            return {"page": next((int(n) for n, path in re.findall(r"\[(\d+)\] [^\n]*\((/[^)]*)\)", prompt) if path == "/date-night-food"), None)}
         assert task == "researched_email", task
         return self.emails.pop(0) if len(self.emails) > 1 else self.emails[0]
 
@@ -328,7 +341,7 @@ def test_only_planned_features_are_promised(home, monkeypatch):
         await ec.add_source(state, "csv", name="c", csv_text=calendar("Planned", days=3))
         assert await ec.planned_features(state) == []    # too late to take part in
         await ec.add_source(state, "csv", name="c", csv_text=calendar("Planned"))
-        monkeypatch.setitem(PAGE, "feature", 0)
+        monkeypatch.setitem(PAGE, "campaign", ON_PAGE)
         brain = Brain()
         await research(state, brain, Site(), monkeypatch)
         d = json.loads((await br._rows(state, "SELECT * FROM brand_research"))[0]["dossier_json"])
@@ -921,3 +934,79 @@ def test_only_the_planned_half_of_a_shared_feature(home):
         [f] = await ec.planned_features(state)
         assert f["name"] == "Super Bowl" and [s["term"] for s in f["searches"]] == ["super bowl food"]
     asyncio.run(go())
+
+
+UP = {"url": "https://example.com/date-night-food", "title": "Date Night Food", "recipes": 6, "section": "Mains for two"}
+
+
+def test_a_campaign_is_pitched_with_a_recipe_from_its_own_page(home, monkeypatch):
+    from sellbird import event_campaigns as ec
+    page = br.parse_feature_page(NIGHT, UP["url"])
+    assert [r["title"] for r in page["recipes"]] == list(DISHES) and page["recipes"][0]["section"] == "Mains for two"
+
+    async def go(choice, site=None, brain=None):
+        (home / "t.db").unlink(missing_ok=True)
+        state, _, _ = await setup(home)
+        await ec.add_source(state, "csv", name="c", csv_text=calendar("Planned", closes="Now"))
+        monkeypatch.setitem(PAGE, "campaign", choice)
+        brain = brain or Brain()
+        got = await research(state, brain, site or Site(), monkeypatch)
+        rows = await br._rows(state, "SELECT * FROM brand_research")
+        return state, brain, json.loads(rows[0]["dossier_json"]) if rows else {}, got
+
+    async def all_of_it():
+        state, brain, d, _ = await go(ON_PAGE)
+        assert d["event"]["page"] == UP and d["page"]["recipe"] == "cafe/steak-frites"
+        assert d["second"]["recipe"] == "cafe/mushroom-chicken-rigatoni"      # their best page is the second email's
+        asked = next(p for t, p in brain.prompts if t == "brand_match")
+        assert "(0) Steak Frites" in asked and "(5) Beef Sliders" in asked
+        assert "The page is already up, and we're confirming partners now." in br._facts_text(d, "shown")
+        await br.redo_outdated(state)
+        assert (await br._rows(state, "SELECT status FROM brand_research"))[0]["status"] == "ready"
+        # Research from before the page was read is done again.
+        d["event"].pop("page")
+        await br._exec(state, "UPDATE brand_research SET dossier_json=?", (json.dumps(d),))
+        assert await br.redo_outdated(state) == 1
+
+        _, _, d, _ = await go({**ON_PAGE, "recipe": 40})                       # not on the page: no campaign
+        assert "event" not in d and d["page"]["recipe"] == "cafe/mushroom-chicken-rigatoni"
+        quiet = Site()
+        monkeypatch.setitem(engine_options._saved, "research_min_views", 5000)
+        _, _, d, _ = await go(ON_PAGE, quiet)                                  # quiet pages don't cost a campaign
+        assert d["page"]["recipe"] == "cafe/steak-frites"
+    asyncio.run(all_of_it())
+
+
+def test_no_page_no_campaign_and_a_broken_page_waits(home, monkeypatch):
+    from sellbird import event_campaigns as ec
+
+    class NoPage(Brain):
+        async def think_json(self, prompt, session_id=None, agent="", task=""):
+            return {"page": None} if task == "campaign_page" else await super().think_json(prompt, session_id, agent, task)
+
+    async def go():
+        state, _, _ = await setup(home)
+        await ec.add_source(state, "csv", name="c", csv_text=calendar("Planned"))
+        monkeypatch.setitem(PAGE, "campaign", ON_PAGE)
+        assert (await research(state, NoPage(), Site(), monkeypatch)) == {"ready": 1}
+        assert "event" not in json.loads((await br._rows(state, "SELECT * FROM brand_research"))[0]["dossier_json"])
+        (home / "t.db").unlink()
+
+        async def down(url):
+            raise br.SourceError("Couldn't read it")
+        monkeypatch.setattr(br, "_own_page", down)
+        state, _, _ = await setup(home)
+        await ec.add_source(state, "csv", name="c", csv_text=calendar("Planned"))
+        assert "Couldn't read" in (await research(state, Brain(), Site(), monkeypatch))["problem"]
+        assert await br._rows(state, "SELECT * FROM brand_research") == []
+    asyncio.run(go())
+
+
+def test_a_campaign_whose_page_is_up_is_not_called_upcoming(home):
+    d = {**campaign_dossier(), "event": {**EVENT, "deadline": "now", "page": UP}}
+    facts = br._facts_text(d, "shown")
+    body = CAMPAIGN["body"].replace("We're putting together restaurant dishes", "We have a page of restaurant dishes").replace(
+        "It goes live January 24.", "The page is already up, and we're confirming partners now.")
+    ok, old = ([{**CAMPAIGN, "body": br._signed(b, config())}] for b in (body, CAMPAIGN["body"]))
+    assert br.draft_problems(ok, d, facts, "shown", greeting="Ciao Sam,") == []
+    assert any("still coming" in p for p in br.draft_problems(old, d, facts, "shown", greeting="Ciao Sam,"))
