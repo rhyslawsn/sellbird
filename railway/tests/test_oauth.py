@@ -88,6 +88,17 @@ def test_the_old_key_keeps_it_on_but_opens_nothing(hosted, monkeypatch):
     assert knock(base, query=f"?key={key}").status_code == 401
 
 
+def test_grok_bot_can_register(hosted):
+    base, access = hosted
+    access.set_enabled(True)
+    r = httpx.post(f"{base}/register", json={"client_name": "Cursor", "token_endpoint_auth_method": "none",
+                   "redirect_uris": ["cursor://anysphere.cursor-mcp/oauth/callback",
+                                     "https://www.cursor.com/agents/mcp/oauth/callback",
+                                     "http://localhost:8787/callback"]})
+    assert r.status_code == 201
+    assert register(base, "cursor://someone.else/cb").status_code == 400
+
+
 def test_an_agent_gets_in_only_after_approval(hosted):
     base, access = hosted
     access.set_enabled(True)

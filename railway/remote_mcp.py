@@ -42,7 +42,9 @@ MCP_PATH = "/mcp"
 WAIT_PATH = "/oauth/wait"
 OAUTH_PATHS = ("/authorize", "/token", "/register", "/revoke", WAIT_PATH)
 # Where an agent may be sent back to: known agent hosts over https, or this computer.
-CLIENT_HOSTS = ("claude.ai", "claude.com", "chatgpt.com", "grok.com", "x.ai")
+CLIENT_HOSTS = ("claude.ai", "claude.com", "chatgpt.com", "grok.com", "x.ai", "cursor.com")
+# Grok Bot and Cursor may register their app link next to the web and loopback ones, so it must pass too.
+APP_REDIRECTS = ("cursor://anysphere.cursor-mcp/oauth/callback",)
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
 ACCESS_SECONDS, REFRESH_SECONDS = 3600, 30 * 86400
 PENDING_SECONDS, CODE_SECONDS = 600, 300
@@ -76,6 +78,8 @@ def public_base() -> str | None:
 
 
 def _allowed_redirect(uri: str) -> bool:
+    if uri in APP_REDIRECTS:
+        return True
     parts = urlsplit(uri)
     host = (parts.hostname or "").lower()
     if parts.scheme == "http":
@@ -167,7 +171,9 @@ class AgentAccess(OAuthAuthorizationServerProvider):
         return OAuthClientInformationFull.model_validate(saved) if saved else None
 
     async def register_client(self, client_info):
-        if not all(_allowed_redirect(str(u)) for u in client_info.redirect_uris or []):
+        refused = [str(u)[:200] for u in client_info.redirect_uris or [] if not _allowed_redirect(str(u))]
+        if refused:
+            logger.warning(f"Remote agent refused, return addresses not allowed: {refused[:5]}")
             raise RegistrationError("invalid_redirect_uri", "Sellbird only connects known agent hosts or this computer.")
         clients = self.data["clients"]
         for old in [k for k in clients if k not in self.data["approved"]]:
