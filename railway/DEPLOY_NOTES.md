@@ -76,3 +76,6 @@ A failed Claude call logs the CLI's own reason (it prints it on stdout). A usage
 Research: the product must come from the brand's own site (read one click deeper, to product pages and their share photo); news needs its year in the source and must be about that brand or product; a rise counts only from 500 impressions in four weeks. Drafts may not quote anyone, say news "just" happened, or say copycat. "Research again" also works on a company with a waiting draft, which it rejects.
 
 Company search (patch_search.py, company_search.py): Scout rotates through product searches ("best hot sauce", "hot sauce company Canada"...) instead of repeating three, takes the brands "best" articles link to, and re-reads the saved directory pages every 7 days. Both settings are under Engine options. Test: copy railway/tests/test_company_search.py into a patched tree's tests/.
+
+The TinyFish search key can be set in the dashboard (Set up, Sending and keys). Scout reads it at
+each search, so no restart is needed (`patch_tinyfish.py`).
