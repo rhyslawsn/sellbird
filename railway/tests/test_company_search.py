@@ -86,3 +86,11 @@ async def test_directory_pages_are_reread_only_when_due(tmp_path, monkeypatch):
     await cs.reread_directories(scout)
     await cs.reread_directories(scout)
     assert runs == [("pages", ["https://example.com/members"])]
+
+
+def test_bing_result_links_are_unwrapped():
+    import base64
+
+    packed = base64.urlsafe_b64encode(b"https://onesauce.com/shop").decode().rstrip("=")
+    assert cs.unwrap(f"https://www.bing.com/ck/a?!&&p=x&u=a1{packed}&ntb=1") == "https://onesauce.com/shop"
+    assert cs.unwrap("https://onesauce.com/ck/a?u=zz") == "https://onesauce.com/ck/a?u=zz"

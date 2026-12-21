@@ -8,9 +8,12 @@ pages are re-read on a schedule. The fit check still runs before anyone is looke
 """
 from __future__ import annotations
 
+import base64
 import logging
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 from bs4 import BeautifulSoup
 
@@ -88,6 +91,19 @@ def list_links(html: str, url: str) -> list[str]:
     return hosts
 
 
+def unwrap(url: str) -> str:
+    """The page behind a Bing result link (bing.com/ck/a?...&u=a1<base64 address>)."""
+    parsed = urlparse(url)
+    if not (parsed.hostname or "").endswith("bing.com") or not parsed.path.startswith("/ck/"):
+        return url
+    packed = parse_qs(parsed.query).get("u", [""])[0][2:]
+    try:
+        real = base64.urlsafe_b64decode(packed + "=" * (-len(packed) % 4)).decode()
+    except (ValueError, UnicodeDecodeError):
+        return url
+    return real if real.startswith("http") else url
+
+
 async def find(scout) -> list[dict]:
     """The next few searches' new companies."""
     every = queries(scout.config.icp.geography)
@@ -122,7 +138,7 @@ async def find(scout) -> list[dict]:
         if len(companies) >= MAX_COMPANIES or scout._queries_this_cycle >= scout.max_queries:
             break
         query = every[(cursor + step) % len(every)]
-        results = await scout._web_search(query)
+        results = [(unwrap(u), snippet) for u, snippet in await scout._web_search(query)]
         used += 1
         added = articles = 0
         for url, _snippet in results:
@@ -141,7 +157,9 @@ async def find(scout) -> list[dict]:
                     added += await take(domain, "web_list", url)
             else:
                 added += await take(scout._extract_domain(url), "web_search", url)
-        logger.info(f"Scout: searched '{query}', {added} new companies.")
+        hosts = Counter(scout._extract_domain(u) for u, _ in results)
+        logger.info(f"Scout: searched '{query}': {len(results)} results from "
+                    f"{', '.join(h for h, _ in hosts.most_common(6)) or 'nowhere'}; {added} new companies.")
 
     await scout.state.set_setting(CURSOR_KEY, str((cursor + used) % len(every)))
     return companies
