@@ -68,7 +68,7 @@ async def _skip_existing_columns(db, script):
 ''', encoding="utf-8")
 
 # 5. Remote MCP endpoint: same tools and agent limits as `sellbird mcp`, over HTTP at /mcp.
-# Needs SELLBIRD_MCP_TOKEN; without it the dashboard runs exactly as before.
+# OAuth only, switched on from the dashboard (Your agent). It also imports site_auth (patch_oauth.py).
 import shutil
 shutil.copy(Path(__file__).with_name("remote_mcp.py"), root / "sellbird" / "remote_mcp.py")
 sub("sellbird/dashboard.py",

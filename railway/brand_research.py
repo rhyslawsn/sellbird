@@ -18,10 +18,11 @@ checks it before it reaches the Outbox: it has to name the product and the page,
 number in it has to be one of the facts.
 
 Settings are engine options (research_*, mockup_share). The connection is any MCP server over
-https that has the tools in SOURCE_TOOLS; its key is SELLBIRD_SOURCE_MCP_TOKEN in .env.
+https that has the tools in SOURCE_TOOLS; Sellbird signs in to it with OAuth (site_auth.py).
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextvars
 import hashlib
@@ -32,10 +33,11 @@ import re
 from datetime import datetime, timedelta, timezone
 from urllib.parse import unquote, urljoin, urlparse
 
+from sellbird import site_auth
+
 logger = logging.getLogger("sellbird.brand_research")
 
 SOURCE_TOOLS = ("match_recipes", "get_recipe_demand", "find_similar_clients", "render_placement_mockup")
-TOKEN_ENV = "SELLBIRD_SOURCE_MCP_TOKEN"
 CLIENTS_KEY = "past_clients"
 CLIENTS_PROPOSED_KEY = "past_clients_proposed"
 FEATURE_PAGES_KEY = "brand_feature_pages"
@@ -135,34 +137,24 @@ def source_url() -> str:
     return str(_opt("research_source_url") or "").strip()
 
 
-def source_token() -> str:
-    """The key saved in the dashboard (.env), else the one set on the service. The file is read each
-    time and wins, so a replaced key works without a restart."""
-    try:
-        from dotenv import dotenv_values
-
-        from sellbird.paths import PROJECT_ROOT
-        saved = (dotenv_values(PROJECT_ROOT / ".env").get(TOKEN_ENV) or "").strip()
-    except Exception:
-        saved = ""
-    return saved or os.environ.get(TOKEN_ENV, "").strip()
-
-
 def connected() -> bool:
-    return bool(source_url() and source_token())
+    return site_auth.signed_in(source_url())
 
 
 class Source:
     """One MCP session with your site. Use as ``async with Source() as site``."""
 
     def __init__(self, url: str = "", token: str = ""):
-        self.url, self.token = url or source_url(), token or source_token()
+        self.url, self.token = url or source_url(), token
 
     async def __aenter__(self):
         if urlparse(self.url).scheme != "https":
             raise SourceError("The site connection needs an https address.")
         if not self.token:
-            raise SourceError("The site connection has no key.")
+            try:
+                self.token = await asyncio.to_thread(site_auth.access_token, self.url)
+            except site_auth.SignInError as e:
+                raise SourceError(str(e)) from None
         await self._knock()
         from contextlib import AsyncExitStack
 
@@ -179,7 +171,7 @@ class Source:
             await self._close()
             if not isinstance(e, Exception):
                 raise  # cancelled, not refused
-            raise SourceError(f"Couldn't connect to your site ({type(e).__name__}). Check the address and key.") from None
+            raise SourceError(f"Couldn't connect to your site ({type(e).__name__}). Check the address, or connect again.") from None
         return self
 
     async def _knock(self):
@@ -196,7 +188,7 @@ class Source:
         except Exception as e:
             raise SourceError(f"Couldn't reach that address ({type(e).__name__}).") from None
         if code in (401, 403):
-            raise SourceError("Your site refused the key. Check it matches the one your site expects.")
+            raise SourceError("Your site refused the sign-in. Connect again under Set up, Data sources.")
         if code in (404, 405) or 300 <= code < 400:
             raise SourceError(f"There is no MCP server at that address (it answered {code}).")
         if code >= 400:
@@ -1730,7 +1722,7 @@ async def overview(state, config=None) -> dict:
         WHERE c.prospect_id=b.prospect_id)) AS replied FROM brand_drafts b JOIN outbox o ON o.prospect_id=b.prospect_id
         AND o.step=1 AND o.kind='sequence' AND o.status='sent' GROUP BY b.picture""")
     return {
-        "connected": connected(), "url": source_url(), "key_set": bool(source_token()),
+        "connected": connected(), "url": source_url(), "signed_in": connected(),
         "problem": await state.get_setting("brand_research_problem", ""),
         "reach": {**(saved := await reach(state)), "fresh": _reach_fresh(saved)},
         "totals": totals, "today": await done_today(state), "waiting": len(await _waiting(state, config)),

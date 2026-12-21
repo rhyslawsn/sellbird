@@ -148,7 +148,7 @@ sub(R, "        text, html, inline = self._parts(msg)\n",
 # --- dashboard routes --------------------------------------------------------------------
 D = "sellbird/dashboard.py"
 sub(D, '"REOON_API_KEY", "ZEROBOUNCE_API_KEY", "HUNTER_API_KEY"]:\n            if key in data',
-    '"REOON_API_KEY", "ZEROBOUNCE_API_KEY", "HUNTER_API_KEY", "SELLBIRD_SOURCE_MCP_TOKEN"]:\n            if key in data')
+    '"REOON_API_KEY", "ZEROBOUNCE_API_KEY", "HUNTER_API_KEY"]:\n            if key in data')
 sub(D, '            "signals": signals.get(p.get("company_id"), {}),\n        }\n    return items\n',
     '''            "signals": signals.get(p.get("company_id"), {}),
         }
@@ -199,6 +199,19 @@ async def brand_research_action(request: Request):
     await state.init_db()
     await engine_options.refresh(state)
     action = body.get("action")
+    if action in ("connect", "disconnect"):
+        import asyncio
+        from sellbird import remote_mcp, site_auth
+        if action == "disconnect":
+            site_auth.forget()
+            return {"success": True, "message": "Disconnected."}
+        base = remote_mcp.public_base() or f"http://{request.headers.get('host', '')}/"
+        try:
+            url = await asyncio.to_thread(site_auth.start, brand_research.source_url(),
+                                          base + site_auth.CALLBACK_PATH.lstrip("/"))
+        except site_auth.SignInError as e:
+            return _ev_fail(e)
+        return {"success": True, "url": url}
     try:
         if action == "test":
             result = await brand_research.test_connection()
@@ -386,8 +399,10 @@ async function loadBrandResearch(how) {
     '<button class="btn btn-secondary btn-sm" onclick="brAct({action: \'redo_drafts\'}, ' + jsq('Reject ' + d.old_drafts + ' old drafts and research those companies instead?') + ')">Replace them</button></div>' : '';
   const connect = (d.problem ? '<p class="desc" style="color:var(--danger,#e5484d)">' + escHtml(d.problem) + '</p>' : '') +
     '<label class="form-label" for="br-url">MCP address</label><input class="form-input" id="br-url" placeholder="https://api.example.com/mcp" value="' + escHtml(d.url || '') + '">' +
-    '<label class="form-label" for="br-key">Key</label><input class="form-input" id="br-key" type="password" autocomplete="off" placeholder="' + (d.key_set ? 'Saved. Type a new one to replace it' : 'A read-only key for this server') + '">' +
-    '<div class="btn-group br-row"><button class="btn btn-primary btn-sm" onclick="brConnect()">Save and test</button></div>';
+    '<p class="desc">' + (d.signed_in ? 'Signed in.' : 'Sellbird sends you to your site to approve the connection.') + '</p>' +
+    '<div class="btn-group br-row"><button class="btn btn-primary btn-sm" onclick="brConnect()">' + (d.signed_in ? 'Connect again' : 'Connect') + '</button>' +
+    (d.signed_in ? '<button class="btn btn-secondary btn-sm" onclick="brAct({action: \'test\'})">Test</button>' +
+      '<button class="btn btn-ghost btn-sm" onclick="brAct({action: \'disconnect\'}, \'Sign Sellbird out of your site?\')">Disconnect</button>' : '') + '</div>';
   const numbers = brNumbers(d.reach || {}, d.connected);
   const clients = '<p class="desc">One per line: Name | category | what you did for them. Names can be used in emails. Add | performed well to a client whose campaign did. Leave out numbers: ad views come live from your site, with bots left out.</p>' +
     (d.clients_proposed ? '<div class="banner wait">' + icon('alert') + '<div><b>Your agent proposed this list</b><p>Check it, then save it.</p></div></div>' : '') +
@@ -487,15 +502,12 @@ async function brAct(body, ask) {
   if (r && r.success) loadBrandResearch();
 }
 async function brConnect() {
-  const url = document.getElementById('br-url').value.trim(), key = document.getElementById('br-key').value.trim();
+  const url = document.getElementById('br-url').value.trim();
   if (!/^https:\/\//.test(url)) { showToast('The address needs to start with https://', 'error'); return; }
   let r = await evPost('/api/engine-options', {options: {research_source_url: url}});
-  if (r && r.success && key) r = await evPost('/api/settings/env', {SELLBIRD_SOURCE_MCP_TOKEN: key});
-  if (!r || !r.success) { showToast((r && r.message) || 'Could not save.', 'error'); return; }
-  brClean('ds-site-body');
-  showToast('Testing the connection...', 'success');
-  await brAct({action: 'test'});
-  loadBrandResearch();
+  if (r && r.success) r = await evPost('/api/brand-research', {action: 'connect'});
+  if (!r || !r.success || !/^https:\/\//.test(r.url || '')) { showToast((r && r.message) || 'Could not connect.', 'error'); return; }
+  window.location.assign(r.url);
 }
 function brClients() { brClean('ds-clients-body'); brAct({action: 'clients', text: document.getElementById('br-clients').value}); }
 async function brOptions() {

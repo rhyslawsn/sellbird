@@ -130,7 +130,8 @@ def home(tmp_path, monkeypatch):
     import sellbird.paths as paths
     monkeypatch.setattr(paths, "PROJECT_ROOT", tmp_path)
     monkeypatch.setenv("SELLBIRD_SOURCE_MCP_URL", "https://example.com/mcp")
-    monkeypatch.setenv(br.TOKEN_ENV, "t")
+    from sellbird import site_auth
+    site_auth._save({"server": "https://example.com/mcp"})
     monkeypatch.setenv("SELLBIRD_MOCKUP_SHARE", "100")
     for name in ("SELLBIRD_RESEARCH_REQUIRED", "SELLBIRD_RESEARCH_REQUIRE_HOOK", "SELLBIRD_RESEARCH_REQUIRE_MOCKUP"):
         monkeypatch.delenv(name, raising=False)
@@ -241,7 +242,8 @@ def test_no_timely_reason_means_no_email(home, monkeypatch):
 def test_not_connected_writes_nothing(home, monkeypatch):
     async def go():
         state, _, _ = await setup(home)
-        monkeypatch.delenv(br.TOKEN_ENV)
+        from sellbird import site_auth
+        site_auth.forget()
         brain = Brain()
         assert "waiting" in await research(state, brain, Site(), monkeypatch)
         assert await write(state, brain) == [] and brain.prompts == []
@@ -587,7 +589,7 @@ def test_an_email_never_goes_out_without_its_mockup(home, monkeypatch, provider,
     asyncio.run(go())
 
 
-@pytest.mark.parametrize("code,why", [(401, "refused the key"), (500, "error .500.")])
+@pytest.mark.parametrize("code,why", [(401, "refused the sign-in"), (500, "error .500.")])
 def test_a_refused_key_says_so(monkeypatch, code, why):
     real = httpx.AsyncClient
     monkeypatch.setattr(httpx, "AsyncClient", lambda **k: real(transport=httpx.MockTransport(lambda r: httpx.Response(code))))
