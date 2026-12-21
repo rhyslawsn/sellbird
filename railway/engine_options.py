@@ -152,6 +152,16 @@ OPTIONS: dict[str, dict] = {
         "label": "Claude calls per day",
         "help": "Sellbird's own daily count of Claude calls; the cap above is a percent of this. Raise it to keep working past 160 a day.",
     },
+    "search_product_types": {
+        "type": "text", "default": "", "env": "SELLBIRD_SEARCH_PRODUCT_TYPES",
+        "label": "Product types to search for",
+        "help": "Scout rotates through searches like \"best hot sauce\" for each one. Comma-separated. Blank: a built-in list of food, drink and kitchen products.",
+    },
+    "directory_reread_days": {
+        "type": "int", "default": 7, "min": 0, "max": 90, "env": "SELLBIRD_DIRECTORY_REREAD_DAYS",
+        "label": "Re-read directory pages every (days)",
+        "help": "The engine reads your saved directory pages again for new businesses. 0 = only when you run Find businesses.",
+    },
     "pause_prospecting_on_backlog": {
         "type": "bool", "default": False, "env": "SELLBIRD_PAUSE_PROSPECTING_ON_BACKLOG",
         "label": "Pause finding people when no address verifies",
