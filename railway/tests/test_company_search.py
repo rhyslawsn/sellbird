@@ -94,3 +94,10 @@ def test_bing_result_links_are_unwrapped():
     packed = base64.urlsafe_b64encode(b"https://onesauce.com/shop").decode().rstrip("=")
     assert cs.unwrap(f"https://www.bing.com/ck/a?!&&p=x&u=a1{packed}&ntb=1") == "https://onesauce.com/shop"
     assert cs.unwrap("https://onesauce.com/ck/a?u=zz") == "https://onesauce.com/ck/a?u=zz"
+
+
+@pytest.mark.asyncio
+async def test_a_best_article_with_no_list_does_not_add_the_publisher():
+    scout = Scout(["https://magazine.com/best-hot-sauce", "https://saucebrand.com/"], {})
+    scout.max_queries = 1
+    assert [c["domain"] for c in await cs.find(scout)] == ["saucebrand.com"]

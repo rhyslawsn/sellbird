@@ -155,7 +155,8 @@ async def find(scout) -> list[dict]:
                     if added >= MAX_PER_QUERY or len(companies) >= MAX_COMPANIES:
                         break
                     added += await take(domain, "web_list", url)
-            else:
+            elif not query.startswith("best ") or urlparse(url).path in ("", "/"):
+                # An article under "best ..." with no list to read is the publisher, not a brand.
                 added += await take(scout._extract_domain(url), "web_search", url)
         hosts = Counter(scout._extract_domain(u) for u, _ in results)
         logger.info(f"Scout: searched '{query}': {len(results)} results from "
