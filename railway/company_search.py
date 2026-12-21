@@ -48,7 +48,7 @@ NOT_BRANDS = (
     "wholefoodsmarket.com", "kroger.com", "williams-sonoma.com", "surlatable.com", "crateandbarrel.com",
     "bestbuy.com", "homedepot.com", "wayfair.com", "nordstrom.com", "macys.com", "drizly.com",
     "totalwine.com", "reservebar.com", "wine.com", "goldbelly.com", "uncommongoods.com",
-    "skimresources.com", "skimlinks.com", "shareasale.com", "linksynergy.com", "anrdoezrs.net",
+    "skimresources.com", "skimlinks.com", "trx-hub.com", "addtoany.com", "bufferapp.com", "mediavine.com", "shareasale.com", "linksynergy.com", "anrdoezrs.net",
     "jdoqocy.com", "tkqlhce.com", "dpbolvw.net", "kqzyfj.com", "awin1.com", "sjv.io", "pxf.io",
     "prf.hn", "howl.me", "shop-links.co", "go-link.co", "doubleclick.net", "googletagmanager.com",
     "gstatic.com", "gravatar.com", "apple.co", "apps.apple.com", "threads.net", "flipboard.com",
