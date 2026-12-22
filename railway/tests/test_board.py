@@ -118,5 +118,6 @@ async def test_colleagues_get_different_emails():
 async def test_offers_follow_the_kind_of_product(state):
     items = await board.products(state)
     pick = lambda kind: board.best_offer({"kind": kind}, items)["name"]
+    assert pick("brandy") == "Drink pairing"
     assert (pick("red wine"), pick("skillet"), pick("hot sauce"), pick("storage containers")) == \
         ("Drink pairing", "Kitchen essentials", "Ingredient line", "Storage essentials")

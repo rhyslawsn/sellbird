@@ -31,7 +31,7 @@ PHRASES = {
     "storage essentials": "in our storage essentials", "sponsored article": "in an article on our site",
     "social reel": "in a reel on our social channels",
 }
-_DRINK = r"wines?|beers?|ciders?|spirits?|whiske?y|bourbon|gin|vodka|rum|tequila|mezcal|liqueurs?|vermouth|port|sak[eé]|champagne|prosecco|seltzers?|sodas?|coffee|teas?|juices?|kombucha|mixers?|bitters|cocktails?|drinks?|water"
+_DRINK = r"wines?|brand(?:y|ies)|cognac|calvados|grappa|eau de vie|aperitifs?|ap[eé]ritifs?|amaro|ros[eé]|lagers?|ales?|stouts?|beers?|ciders?|spirits?|whiske?y|bourbon|gin|vodka|rum|tequila|mezcal|liqueurs?|vermouth|port|sak[eé]|champagne|prosecco|seltzers?|sodas?|coffee|teas?|juices?|kombucha|mixers?|bitters|cocktails?|drinks?|water"
 _STORAGE = r"storage|containers?|jars?|wraps?|foil|food bags?"
 _KITCHEN = r"cookware|bakeware|pans?|pots?|skillets?|knife|knives|cutlery|utensils?|appliances?|grills?|smokers?|ovens?|boards?|kitchenware|tableware|glassware|blenders?"
 
@@ -376,6 +376,10 @@ async def _everything(state, config=None) -> dict:
     return {"research": research, "products": items, "people": waiting, "matched": matched, "outreach": outreach, "total": len(people)}
 
 
+def _reason(text: str) -> str:
+    return "Your site couldn't make the mockup" if text.startswith("render_placement_mockup") else text
+
+
 async def _companies(state, research: dict, config=None) -> list[dict]:
     line = [r["id"] for r in await brand_research._waiting(state, config)]
     place = {cid: i for i, cid in enumerate(line)}
@@ -393,7 +397,7 @@ async def _companies(state, research: dict, config=None) -> list[dict]:
         elif entry.get("status") == "ready":
             card.update(tag="Researched", rank=0, facts=_facts(entry["dossier"], best_product(entry["dossier"], items)))
         elif entry.get("status") == "skip":
-            card.update(tag="Skipped", rank=2, detail=entry.get("reason") or "Skipped")
+            card.update(tag="Skipped", rank=2, detail=_reason(entry.get("reason") or "Skipped"))
         out.append(card)
     out.sort(key=lambda c: (c["rank"], c.get("order", 0)))
     return out
