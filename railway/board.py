@@ -260,12 +260,8 @@ async def writer_note(state, prospect_ids) -> tuple[str, bool]:
     return text, product is not None
 
 
-async def move(state, prospect_id: str, key: str) -> dict:
-    """You dragged someone onto a product: remember it, and ask for a draft."""
-    prospect = await state.get_prospect(prospect_id)
-    product = next((p for p in await products(state) if p["key"] == key), None)
-    if prospect is None or product is None:
-        raise ValueError("That person or product is no longer there. Refresh the page.")
+async def can_write_to(state, prospect) -> None:
+    """Raises, in plain words, when a new sequence can't be started for this person."""
     if not prospect.email:
         raise ValueError("Sellbird has no email address for them yet, so it can't write to them.")
     if await state.is_suppressed(prospect.email):
@@ -273,16 +269,49 @@ async def move(state, prospect_id: str, key: str) -> dict:
     if await state.colleague_who_replied(prospect.id):
         raise ValueError("Someone at their company already replied, so nobody else there is emailed.")
     out = await _rows(state, "SELECT 1 FROM outbox WHERE prospect_id=? AND kind='sequence' AND status IN ('approved','sending','sent') LIMIT 1",
-                      (prospect_id,))
+                      (prospect.id,))
     if out or prospect.status in STOPPED:
         raise ValueError("They already have an email that's approved or sent.")
-    await brand_research._leave_old_campaigns(state, prospect_id)  # a waiting draft for something else
+
+
+async def find_product(state, wanted: str) -> dict:
+    """A product by its key or its name. Part of a name is enough when only one has it."""
+    items, want = await products(state), wanted.strip().lower()
+    hits = [p for p in items if want in (p["key"].lower(), p["name"].lower())] or \
+        [p for p in items if want and want in p["name"].lower()]
+    if len(hits) != 1:
+        raise ValueError("That product is no longer there. Refresh the page, or read the list again." if not hits else
+                         "That could be several products: " + "; ".join(p["name"] for p in hits[:6]) + ".")
+    return hits[0]
+
+
+async def clear_waiting(state, prospect_id: str) -> None:
+    """Drop the drafts waiting for this person, so a new one can take their place."""
+    await brand_research._leave_old_campaigns(state, prospect_id)
     await _exec(state, "DELETE FROM brand_drafts WHERE prospect_id=?", (prospect_id,))
-    await _exec(state, "INSERT INTO board_products (prospect_id, product, name, placed_by, requested) VALUES (?,?,?,'you',1) "
+
+
+async def place(state, prospect_id: str, product: dict, ask: bool) -> None:
+    await _exec(state, "INSERT INTO board_products (prospect_id, product, name, placed_by, requested) VALUES (?,?,?,'you',?) "
                        "ON CONFLICT(prospect_id) DO UPDATE SET product=excluded.product, name=excluded.name, "
-                       "placed_by='you', requested=1, updated_at=CURRENT_TIMESTAMP", (prospect_id, key, product["name"]))
-    await _exec(state, "UPDATE prospects SET status='new' WHERE id=?", (prospect_id,))
-    return {"name": product["name"]}
+                       "placed_by='you', requested=excluded.requested, updated_at=CURRENT_TIMESTAMP",
+                (prospect_id, product["key"], product["name"], int(ask)))
+
+
+async def move(state, prospect_id: str, wanted: str, draft: bool = True) -> dict:
+    """You (or your agent) matched someone to a product. With ``draft``, a draft is asked for and any
+    waiting one is dropped; without it, only the match is kept."""
+    prospect = await state.get_prospect(prospect_id)
+    if prospect is None:
+        raise ValueError("That person is no longer there. Refresh the page.")
+    product = await find_product(state, wanted)
+    await can_write_to(state, prospect)
+    if draft:
+        await clear_waiting(state, prospect_id)
+    await place(state, prospect_id, product, draft)
+    if draft or prospect.status == "no_tip":
+        await _exec(state, "UPDATE prospects SET status='new' WHERE id=?", (prospect_id,))
+    return {"name": product["name"], "product": product["key"], "confirmed": product.get("confirmed", True)}
 
 
 # --- the page ------------------------------------------------------------------------------

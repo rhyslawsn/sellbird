@@ -92,3 +92,8 @@ writing, there is no minimum score, and everyone reachable at a researched compa
 their own. A handful of upstream tests assert the old rules and fail on purpose (`test_send_window`,
 `test_sending_held`, `test_prospecting_stall`, `test_security_defaults`). Offers and campaigns are
 under Engine options.
+
+Agent tools for people and sequences (`agent_tools.py`, `patch_agent_tools.py`): `products_list`,
+`person_match`, `outreach_get`, `sequence_write`, `sequence_update`, `person_add`, `person_update` and
+`email_check`. Every email an agent writes waits for approval, on autopilot too. The agent can't touch
+consent, opt-outs or status, and can't change an email or address once something is approved or sent.
