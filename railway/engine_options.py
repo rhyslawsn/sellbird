@@ -142,6 +142,22 @@ OPTIONS: dict[str, dict] = {
         "label": "Keep finding people during quiet hours",
         "help": "Quiet hours stop only sending and replies. Finding people, profiling and drafting go on.",
     },
+    "usage_cap": {
+        "type": "bool", "default": False, "env": "SELLBIRD_USAGE_CAP",
+        "label": "Limit how much Claude Sellbird uses",
+        "help": "Off: Sellbird keeps working until your Claude plan itself runs out, which it shares with you. On: it stops writing at the two limits below.",
+    },
+    "board_offers": {
+        "type": "text", "env": "SELLBIRD_BOARD_OFFERS",
+        "default": "Newsletter, Header banner, Home page feature, Meals page feature, Drink page feature, Ingredient line, Drink pairing, Kitchen essentials, Storage essentials, Sponsored article, Social reel",
+        "label": "Always-on offers",
+        "help": "The offers under Products on Today, comma-separated. Someone no confirmed event suits gets the one that fits their product.",
+    },
+    "board_campaigns": {
+        "type": "text", "default": "", "env": "SELLBIRD_BOARD_CAMPAIGNS",
+        "label": "Your campaigns",
+        "help": "Campaigns of your own to show under Products on Today, comma-separated. Drag people onto one to draft for them.",
+    },
     "usage_max_percent": {
         "type": "int", "default": 80, "min": 1, "max": 100, "env": "SELLBIRD_USAGE_MAX_PERCENT",
         "label": "Claude usage cap (% of your plan)",

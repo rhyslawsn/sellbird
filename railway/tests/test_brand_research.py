@@ -185,7 +185,7 @@ def test_prospect_to_draft(home, monkeypatch):
         assert await br.writable(state, 3) == 0          # nothing is written before research
         assert await write(state, brain) == [] and brain.prompts == []
         assert await research(state, brain, site, monkeypatch) == {"ready": 1}
-        assert await br.writable(state, 3) == 1          # one person per company
+        assert await br.writable(state, 3) == 3          # everyone reachable there
         rows = await br._rows(state, "SELECT * FROM outbox") or await write(state, brain)
         assert len(rows) == 1 and rows[0]["step"] == 1 and rows[0]["prospect_id"] == ids[0]
         assert "mushroom chicken rigatoni" in rows[0]["body"] and rows[0]["body"].endswith("?\n\nAll the best,\nPenny")
@@ -193,7 +193,7 @@ def test_prospect_to_draft(home, monkeypatch):
         steps = json.loads(campaign["sequence_json"])
         assert json.loads(campaign["prospect_ids_json"]) == [ids[0]] and len(steps) == 3
         assert "soup" in steps[1]["body"]                # follow-ups are theirs too
-        assert await br.writable(state, 3) == 0          # colleagues never get the same email
+        assert await br.writable(state, 3) == 2          # colleagues never get the same email: both copies were dropped
         assert await br._waiting(state) == []
         prompt = next(p for t, p in brain.prompts if t == "researched_email")
         assert "Hilltop Cellars" in prompt and "upcoming feature, which" not in prompt

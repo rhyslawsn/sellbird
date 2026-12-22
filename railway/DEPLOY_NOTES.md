@@ -83,3 +83,12 @@ each search, so no restart is needed (`patch_tinyfish.py`).
 When no verifier answers, the address is checked with the mail server itself (`smtp_check.py`,
 `patch_smtp.py`; needs port 25, so Railway Pro), and old guesses are re-checked each cycle. Both
 are under Engine options.
+
+Today is a board (`board.py`, `board.js`, `board.css`, `patch_board.py`): companies, people, products
+and outreach. Dragging someone onto a product asks for a draft on the next cycle, skipping research and
+address checks; it still needs approval, and it waits until the address is verified. Quiet hours stop
+only sending, there is no usage cap unless `usage_cap` is on, a waiting campaign doesn't hold up
+writing, there is no minimum score, and everyone reachable at a researched company gets an email of
+their own. A handful of upstream tests assert the old rules and fail on purpose (`test_send_window`,
+`test_sending_held`, `test_prospecting_stall`, `test_security_defaults`). Offers and campaigns are
+under Engine options.
