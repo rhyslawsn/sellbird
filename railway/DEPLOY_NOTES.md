@@ -79,3 +79,7 @@ Company search (patch_search.py, company_search.py): Scout rotates through produ
 
 The TinyFish search key can be set in the dashboard (Set up, Sending and keys). Scout reads it at
 each search, so no restart is needed (`patch_tinyfish.py`).
+
+When no verifier answers, the address is checked with the mail server itself (`smtp_check.py`,
+`patch_smtp.py`; needs port 25, so Railway Pro), and old guesses are re-checked each cycle. Both
+are under Engine options.

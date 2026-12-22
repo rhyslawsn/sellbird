@@ -162,6 +162,16 @@ OPTIONS: dict[str, dict] = {
         "label": "Re-read directory pages every (days)",
         "help": "The engine reads your saved directory pages again for new businesses. 0 = only when you run Find businesses.",
     },
+    "email_ping": {
+        "type": "bool", "default": True, "env": "SELLBIRD_EMAIL_PING",
+        "label": "Check addresses with the mail server",
+        "help": "When no verifier key gives an answer, ask the company's mail server whether the address exists. Nothing is sent. Needs port 25 (Railway Pro).",
+    },
+    "email_recheck_per_cycle": {
+        "type": "int", "default": 15, "min": 0, "max": 100, "env": "SELLBIRD_EMAIL_RECHECK_PER_CYCLE",
+        "label": "Old guesses to re-check per cycle",
+        "help": "How many unverified addresses to try again each cycle. Uses verifier credits first, if you have any. 0 turns it off.",
+    },
     "pause_prospecting_on_backlog": {
         "type": "bool", "default": False, "env": "SELLBIRD_PAUSE_PROSPECTING_ON_BACKLOG",
         "label": "Pause finding people when no address verifies",
