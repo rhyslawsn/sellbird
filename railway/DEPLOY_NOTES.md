@@ -97,3 +97,9 @@ Agent tools for people and sequences (`agent_tools.py`, `patch_agent_tools.py`):
 `person_match`, `outreach_get`, `sequence_write`, `sequence_update`, `person_add`, `person_update` and
 `email_check`. Every email an agent writes waits for approval, on autopilot too. The agent can't touch
 consent, opt-outs or status, and can't change an email or address once something is approved or sent.
+
+When an address doesn't exist, `smtp_check.other_formats` asks the same mail server about the other
+usual formats (at most a handful, in one connection), a colleague's proven format first, never one
+that could be somebody else's. New people get this at once; everyone guessed or invalid gets it in
+one full pass (raise `FULL_PASS` in `smtp_check.py` to repeat it), then per cycle. The log line says
+why servers gave no answer.

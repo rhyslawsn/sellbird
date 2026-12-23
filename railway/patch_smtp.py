@@ -59,4 +59,18 @@ sub("sellbird/main.py", '''                tasks.append(("profile", run_profile_
             from sellbird import smtp_check
             tasks.append(("email_recheck", smtp_check.recheck(state, env)))
 ''')
+# Someone new whose address doesn't exist: try the other usual formats straight away.
+sub(F, '''    if status is None:
+        # Verification couldn't decide''', '''    if status == "invalid":
+        from sellbird import smtp_check
+        try:
+            other, _ = await smtp_check.other_formats(state, first_name, last_name, candidate, other_people)
+        except Exception as e:
+            logger.debug(f"Other formats failed for {domain}: {e}")
+            other = ""
+        if other:
+            candidate, status = other, "verified"
+
+    if status is None:
+        # Verification couldn't decide''')
 print("patched")

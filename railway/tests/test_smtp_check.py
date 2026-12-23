@@ -1,8 +1,12 @@
 import asyncio
 
 import pytest
+import pytest_asyncio
 
-from sellbird import smtp_check
+from sellbird import engine_options, smtp_check
+from sellbird.integrations import email_finder
+from sellbird.models.prospect import Prospect
+from sellbird.state import StateManager
 
 pytestmark = pytest.mark.asyncio
 
@@ -43,24 +47,97 @@ async def test_reads_the_server_answer(monkeypatch, replies, expected):
         assert await smtp_check.check("jane@example.com", "127.0.0.1") == expected
 
 
-async def test_recheck_settles_old_guesses_once(tmp_path, monkeypatch):
-    from sellbird.integrations import email_finder
-    from sellbird.models.prospect import Prospect
-    from sellbird.state import StateManager
-
+@pytest_asyncio.fixture
+async def people(tmp_path, monkeypatch):
+    """A database, a mail server where only bo.ray, jdoe and amy exist, and no verifier keys."""
     state = StateManager(tmp_path / "s.db")
     await state.init_db()
-    pid = await state.add_prospect(Prospect(first_name="Jane", last_name="Doe", email="jane@example.com",
-                                            email_status="guess", status="new"))
+    mail = await server({"bo.ray": "250 ok", "jdoe": "250 ok", "amy": "250 ok", "*": "550 5.1.1 user unknown"})
+    monkeypatch.setattr(smtp_check, "_paused_until", 0.0)
+    monkeypatch.setattr(smtp_check, "PORT", mail.sockets[0].getsockname()[1])
+    monkeypatch.setattr(email_finder, "_hunter_api_key", lambda: "")
 
     async def mx(domain):
-        return "mx.example.com"
-
-    async def verdict(email, env=None):
-        return "verified"
-
+        return "127.0.0.1"
     monkeypatch.setattr(email_finder, "get_mx_host", mx)
-    monkeypatch.setattr(email_finder, "verify_published_address", verdict)
-    assert await smtp_check.recheck(state, None) == 1
-    assert (await state.get_prospect(pid)).email_status == "verified"
-    assert await smtp_check.recheck(state, None) == 0
+
+    async def add(first, last, email, email_status="guess", **kw):
+        return await state.add_prospect(Prospect(first_name=first, last_name=last, email=email, email_status=email_status, **kw))
+    async with mail:
+        yield state, add
+
+
+async def seen(state, pid):
+    p = await state.get_prospect(pid)
+    return p.email, p.email_status
+
+
+async def test_a_full_pass_tries_other_formats_once(people):
+    state, add = people
+    bo = await add("Bo", "Ray", "bo.ray@example.com")
+    jane = await add("Jane", "Doe", "jane.doe@example.com")
+    amy = await add("Amy", "Lin", "amy.lin@example.com", "invalid")
+    zed = await add("Zed", "Orr", "zed.orr@example.com", "invalid")
+    gone = await add("Amy", "Orr", "amy.orr@example.com", "invalid", status="bounced")
+    assert await smtp_check.recheck(state, None) == 2
+    assert await seen(state, bo) == ("bo.ray@example.com", "verified")
+    assert await seen(state, jane) == ("jdoe@example.com", "verified")
+    assert await seen(state, zed) == ("zed.orr@example.com", "invalid")
+    assert await seen(state, gone) == ("amy.orr@example.com", "invalid")
+    # Another Amy is known there, so amy@ could be hers: never tried.
+    assert await seen(state, amy) == ("amy.lin@example.com", "invalid")
+
+
+async def test_never_takes_someone_elses_address(people):
+    state, add = people
+    await add("John", "Doe", "john.doe@example.com", "risky")
+    jane = await add("Jane", "Doe", "jane.doe@example.com", "invalid")
+    assert await smtp_check.other_formats(state, "Jane", "Doe", "jane.doe@example.com") == ("", "invalid")  # jdoe@ could be John's
+    amy = await add("Amy", "Lin", "amy.lin@example.com", "invalid")
+    assert await smtp_check.other_formats(state, "Amy", "Lin", "amy.lin@example.com") == ("amy@example.com", "verified")
+    assert (await state.get_email_pattern("example.com"))["pattern"] == "{f}"
+    assert (await seen(state, jane))[1] == (await seen(state, amy))[1] == "invalid"
+
+
+async def test_drafts_follow_unless_one_is_approved(people):
+    state, add = people
+    jane = await add("Jane", "Doe", "jane.doe@example.com", "invalid", status="queued")
+    draft = await state.add_outbox_item(prospect_id=jane, to_email="jane.doe@example.com", subject="hi", body="x", send_at="2026-01-01")
+    await state.approve_outbox(draft)
+    await smtp_check.recheck(state, None)
+    assert (await seen(state, jane))[0] == "jane.doe@example.com"
+    async with state._connect() as db:
+        await db.execute("UPDATE outbox SET status='pending_review'")
+        await db.execute("DELETE FROM email_rechecks")
+        await db.commit()
+    await smtp_check.recheck(state, None)
+    assert (await seen(state, jane))[0] == (await state.get_outbox_item(draft))["to_email"] == "jdoe@example.com"
+
+
+async def test_later_cycles_keep_to_the_limit_and_skip_the_settled(people, monkeypatch):
+    state, add = people
+    zed = await add("Zed", "Orr", "zed.orr@example.com")
+    await smtp_check.recheck(state, None)
+    assert (await seen(state, zed))[1] == "invalid"
+    asked = []
+    real = smtp_check.probe
+
+    async def probe(emails, mx_host):
+        asked.append(emails)
+        return await real(emails, mx_host)
+    monkeypatch.setattr(smtp_check, "probe", probe)
+    await smtp_check.recheck(state, None)
+    assert asked == []
+    monkeypatch.setattr(engine_options, "get", lambda name: 1 if name == "email_recheck_per_cycle" else True)
+    await add("Bo", "Ray", "bo.ray@example.com")
+    await add("Kit", "Orr", "kit.orr@example.com")
+    await smtp_check.recheck(state, None)
+    assert len({e[0] for e in asked if "." in e[0].split("@")[0]}) == 1
+
+
+async def test_a_new_person_gets_the_other_formats_too(people):
+    state, _ = people
+    found = await email_finder.find_email("Jane", "Doe", "example.com", state=state)
+    assert (found.email, found.status) == ("jdoe@example.com", "verified")
+    found = await email_finder.find_email("Jane", "Doe", "example.com", state=state, other_people=[("Jim", "Doe")])
+    assert found.status != "verified"

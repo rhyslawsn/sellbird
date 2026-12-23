@@ -218,7 +218,6 @@ sub(S, '''        await self.state.update_campaign(campaign.id, status="active")
         await self.state.update_campaign(campaign.id, status="active")
         if skipped:
 ''')
-sub("sellbird/smtp_check.py", "AND status = 'new' AND COALESCE(email, '')", "AND status IN ('new', 'queued') AND COALESCE(email, '')")
 
 # --- the dashboard ---------------------------------------------------------------------------
 sub(D, '@app.get("/api/event-campaigns")\n', '''async def _board_state():

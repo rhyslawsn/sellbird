@@ -185,8 +185,8 @@ OPTIONS: dict[str, dict] = {
     },
     "email_recheck_per_cycle": {
         "type": "int", "default": 15, "min": 0, "max": 100, "env": "SELLBIRD_EMAIL_RECHECK_PER_CYCLE",
-        "label": "Old guesses to re-check per cycle",
-        "help": "How many unverified addresses to try again each cycle. Uses verifier credits first, if you have any. 0 turns it off.",
+        "label": "Unsettled addresses to check per cycle",
+        "help": "How many guessed or invalid addresses to check each cycle. When one doesn't exist, Sellbird tries the other usual formats. Uses verifier credits first, if you have any. 0 turns it off.",
     },
     "pause_prospecting_on_backlog": {
         "type": "bool", "default": False, "env": "SELLBIRD_PAUSE_PROSPECTING_ON_BACKLOG",
