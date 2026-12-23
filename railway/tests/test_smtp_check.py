@@ -45,6 +45,12 @@ async def test_reads_the_server_answer(monkeypatch, replies, expected):
     monkeypatch.setattr(smtp_check, "PORT", mail.sockets[0].getsockname()[1])
     async with mail:
         assert await smtp_check.check("jane@example.com", "127.0.0.1") == expected
+    assert ("example.com" in smtp_check.said) == (expected is None)
+
+
+async def test_the_servers_reason_is_kept_without_addresses():
+    smtp_check._quote("example.com", 550, "5.7.1 <jane@example.com>: blocked\nsee https://example.org")
+    assert smtp_check.said["example.com"] == "550 5.7.1 <(address)>: blocked see https://example.org"
 
 
 @pytest_asyncio.fixture

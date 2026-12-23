@@ -31,6 +31,8 @@ _unreachable = 0
 _paused_until = 0.0
 # Why servers gave no answer, for the log. Counts and reply codes only.
 silent: Counter = Counter()
+# What the last server at each domain said when it wouldn't answer, with addresses taken out.
+said: dict[str, str] = {}
 
 # The other formats to try when an address doesn't exist, likeliest first. Never a bare last name:
 # at a family business that is often somebody else.
@@ -58,6 +60,13 @@ def _code(code: int, text: str) -> str:
     return f"{code} {more.group()}" if more else str(code)
 
 
+def _quote(domain: str, code, text: str) -> None:
+    words = re.sub(r"[^\s<>@]+@[^\s<>@]+", "(address)", " ".join(str(text or "").split()))
+    if len(said) > 2000:
+        said.clear()
+    said[domain] = f"{code} {words}".strip()[:300]
+
+
 async def probe(emails: list[str], mx_host: str) -> dict[str, str]:
     """Ask about addresses at one domain, in order, in one connection, stopping at the first that
     exists. {address: "verified" | "invalid" | "risky"}; one the server won't settle is left out."""
@@ -75,6 +84,7 @@ async def probe(emails: list[str], mx_host: str) -> dict[str, str]:
     except Exception as e:
         logger.debug(f"Mail server {mx_host} unreachable: {e}")
         silent["no connection"] += 1
+        _quote(domain, getattr(e, "code", ""), f"{type(e).__name__}: {e}")
         _unreachable += 1
         if _unreachable >= MAX_UNREACHABLE:
             _unreachable, _paused_until = 0, time.monotonic() + BACKOFF
@@ -82,17 +92,20 @@ async def probe(emails: list[str], mx_host: str) -> dict[str, str]:
                            "on port 25; pausing it for an hour.")
         return {}
     _unreachable = 0
+    said.pop(domain, None)
     found: dict[str, str] = {}
     try:
         await smtp.ehlo()
         code, text = await _reply(smtp, f"MAIL FROM:<{sender}>")
         if code != 250:
             silent[f"refused us: {_code(code, text)}"] += 1
+            _quote(domain, code, text)
             return found
         fake_code, fake_text = await _reply(smtp, f"RCPT TO:<no-{uuid.uuid4().hex[:12]}@{domain}>")
         accepts_all = fake_code in (250, 251)
         if not accepts_all and (fake_code < 500 or _ABOUT_US.search(fake_text)):
             silent[f"refused us: {_code(fake_code, fake_text)}"] += 1
+            _quote(domain, fake_code, fake_text)
             return found
         for email in emails:
             code, text = await _reply(smtp, f"RCPT TO:<{email}>")
@@ -108,9 +121,11 @@ async def probe(emails: list[str], mx_host: str) -> dict[str, str]:
                 found[email] = "invalid"
             else:
                 silent[f"unclear: {_code(code, text)}"] += 1
+                _quote(domain, code, text)
                 return found  # it has stopped answering plainly
     except Exception as e:
         silent["dropped the connection"] += 1
+        _quote(domain, getattr(e, "code", ""), f"{type(e).__name__}: {e}")
         logger.debug(f"Mail server check failed for {domain}: {e}")
     finally:
         try:

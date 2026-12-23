@@ -200,7 +200,8 @@ sub(M, '''    @server.tool()
     @server.tool()
     async def email_check(emails: list[str]) -> dict:
         """Check whether up to 10 email addresses exist. No email is sent. `status` is verified,
-        risky (the domain accepts everything), invalid, or guess (nobody could tell). Only verified
+        risky (the domain accepts everything), invalid, or guess (nobody could tell; `server_said`
+        is the mail server's own reason, if it gave one). Only verified
         ones can be emailed unless the user allows risky. Someone in Sellbird with that address gets
         the result saved. Can take a minute, and may use the user's verifier credits."""
         return await guarded(lambda c: c.post("/api/email-check", {"emails": emails}, timeout=150.0))

@@ -47,21 +47,25 @@ async def check_emails(state, env, emails) -> list[dict]:
         raise ValueError("Give at least one email address.")
     if len(wanted) > MAX_CHECKS:
         raise ValueError(f"Check at most {MAX_CHECKS} addresses at a time.")
+    from sellbird import smtp_check
     from sellbird.integrations import email_finder
     gate = asyncio.Semaphore(4)
 
     async def one(email: str) -> dict:
         if not _EMAIL_RE.match(email):
             return {"email": email, "status": "invalid", "meaning": "That isn't an email address."}
+        domain = email.rpartition("@")[2]
         async with gate:
-            if not await email_finder.get_mx_host(email.rpartition("@")[2]):
+            if not await email_finder.get_mx_host(domain):
                 # A DNS hiccup looks the same, so nothing is saved.
                 return {"email": email, "status": "guess", "meaning": "No mail server was found for that domain."}
             status = await email_finder.verify_published_address(email, env)
         person = await state.get_prospect_by_email(email)
         if person is not None and status != "guess" and status != person.email_status:
             await state.update_prospect_email(person.id, email, status)
-        return {"email": email, "status": status, "meaning": VERDICTS[status], **({"prospect_id": person.id} if person else {})}
+        return {"email": email, "status": status, "meaning": VERDICTS[status],
+                **({"server_said": smtp_check.said[domain]} if status == "guess" and domain in smtp_check.said else {}),
+                **({"prospect_id": person.id} if person else {})}
 
     return [{**r, "check": board.CHECKS[r["status"]], "can_be_emailed": r["status"] == "verified"}
             for r in await asyncio.gather(*(one(e) for e in wanted))]
