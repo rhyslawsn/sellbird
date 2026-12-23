@@ -38,9 +38,9 @@ said: dict[str, str] = {}
 # at a family business that is often somebody else.
 FORMATS = ("{f}.{l}", "{f}", "{fi}{l}", "{f}{l}", "{fi}.{l}", "{f}_{l}")
 # Raise this to go through everyone unsettled once more, without the per-cycle limit.
-FULL_PASS = "1"
-FULL_PASS_SECONDS = 600
-AT_ONCE = 4
+FULL_PASS = "2"
+FULL_PASS_SECONDS = 1200
+AT_ONCE = 5
 
 _NO_MAILBOX = re.compile(r"\b5\.1\.(1|10)\b|user unknown|no such user|does not exist", re.I)
 _ABOUT_US = re.compile(r"\b5\.7\.\d+\b|spamhaus|blocklist|blacklist|blocked|banned|reputation", re.I)
@@ -53,6 +53,10 @@ async def _reply(smtp, command: str) -> tuple[int, str]:
 
 def paused() -> bool:
     return not engine_options.get("email_ping") or time.monotonic() < _paused_until
+
+
+def _reoon_key(env) -> str:
+    return getattr(env, "reoon_api_key", "") or ""
 
 
 def _code(code: int, text: str) -> str:
@@ -150,7 +154,7 @@ async def _colleagues(state, domain: str) -> list[tuple[str, str, str, str]]:
             "WHERE email LIKE '%@' || ?", (domain,))).fetchall()]
 
 
-async def other_formats(state, first: str, last: str, tried: str, other_people=None) -> tuple[str, str]:
+async def other_formats(state, first: str, last: str, tried: str, other_people=None, env=None) -> tuple[str, str]:
     """An address that didn't exist: try the other usual formats. (address, "verified"), or
     ("", "invalid") when none exists, or ("", "guess") when the server stopped answering.
 
@@ -162,7 +166,7 @@ async def other_formats(state, first: str, last: str, tried: str, other_people=N
     if not all(me) or not domain:
         return "", "invalid"
     mx_host = await ef.get_mx_host(domain)
-    if not mx_host or paused():
+    if not mx_host or (paused() and not _reoon_key(env)):
         return "", "guess"
     known = await _colleagues(state, domain) if state is not None else []
     others = [n for n in [*[(f, l) for _, f, l, _ in known], *(other_people or [])]
@@ -184,7 +188,23 @@ async def other_formats(state, first: str, last: str, tried: str, other_people=N
         if state is not None:
             await state.save_email_pattern(domain, pattern=ways[hit], source="verified_format", confidence=0.95)
         return hit, "verified"
-    return "", "invalid" if len(found) == len(ways) else "guess"
+    if len(found) == len(ways):
+        return "", "invalid"
+    # The server won't talk to us: Reoon can ask instead, a credit each, for the likeliest few.
+    left = [e for e in ways if e not in found][:int(engine_options.get("reoon_formats_per_person"))]
+    if not left or not _reoon_key(env):
+        return "", "guess"
+    for email in left:
+        verdict = await ef.verify_reoon(email, _reoon_key(env))
+        status = ef._status_from_verdict(verdict) if verdict else None
+        silent["Reoon credits on other formats"] += 1
+        if status == "verified":
+            if state is not None:
+                await state.save_email_pattern(domain, pattern=ways[email], source="verified_format", confidence=0.95)
+            return email, "verified"
+        if status != "invalid":
+            return "", "guess"
+    return "", "invalid"
 
 
 # --- everyone who isn't settled ---------------------------------------------------------------
@@ -221,13 +241,13 @@ async def _settle(state, env, row, tally: Counter) -> None:
             if result != "guess":
                 await _save(state, prospect_id, email, email, result)
         if result == "invalid":
-            other, answer = await other_formats(state, first, last, email)
+            other, answer = await other_formats(state, first, last, email, env=env)
             if other and await _save(state, prospect_id, email, other, "verified"):
                 result = "verified"
                 tally["other format"] += 1
             elif answer == "guess":
                 result = "guess"  # worth another try later; the address itself stays invalid
-        if result == "guess" and paused():
+        if result == "guess" and paused() and not _reoon_key(env):
             return  # the check switched itself off: nothing was learned about this one
     tally[result] += 1
     async with state._connect() as db:
@@ -240,19 +260,26 @@ async def recheck(state, env) -> int:
     """Check people whose address is a guess or doesn't exist: some each cycle, or everyone, over as
     many cycles as it takes, when a full pass is due. Returns how many now have a verified address."""
     limit = int(engine_options.get("email_recheck_per_cycle"))
-    if limit <= 0 or paused():
+    if limit <= 0 or (paused() and not _reoon_key(env)):
         return 0
     async with state._connect() as db:
         await db.execute("CREATE TABLE IF NOT EXISTS email_rechecks (prospect_id TEXT PRIMARY KEY, result TEXT, checked_at REAL)")
         await db.commit()
         full = await state.get_setting("email_full_pass", "") != FULL_PASS
+        before = time.time() - AGAIN_AFTER
+        if full:  # everyone unsettled when this pass began, however recently they were tried
+            name, _, began = (await state.get_setting("email_full_pass_began", "")).partition("|")
+            if name != FULL_PASS:
+                began = str(time.time())
+                await state.set_setting("email_full_pass_began", f"{FULL_PASS}|{began}")
+            before = float(began)
         rows = await (await db.execute(
             "SELECT p.id, p.email, p.email_status, COALESCE(p.first_name,''), COALESCE(p.last_name,'') FROM prospects p "
             "LEFT JOIN email_rechecks r ON r.prospect_id = p.id "
             "WHERE p.email_status IN ('guess','invalid') AND p.status IN ('new','queued','no_tip','write_failed') "
             "AND COALESCE(p.email,'') != '' AND (r.prospect_id IS NULL OR (r.result = 'guess' AND r.checked_at < ?)) "
             "ORDER BY r.checked_at IS NOT NULL, p.created_at DESC LIMIT ?",
-            (time.time() - AGAIN_AFTER, -1 if full else limit))).fetchall()
+            (before, -1 if full else limit))).fetchall()
     tally: Counter = Counter()
     silent.clear()
     by_domain: dict[str, list] = {}
@@ -264,7 +291,7 @@ async def recheck(state, env) -> int:
         nonlocal left
         async with gate:  # one conversation at a time with any one company
             for row in people:
-                if time.monotonic() > stop_at or paused():
+                if time.monotonic() > stop_at or (paused() and not _reoon_key(env)):
                     left += 1
                     continue
                 try:
@@ -280,5 +307,5 @@ async def recheck(state, env) -> int:
         logger.info(f"Email re-check{' (everyone)' if full else ''}: {len(rows) - left} checked, {tally['verified']} verified "
                     f"({tally['other format']} in another format), {tally['risky']} catch-all, {tally['invalid']} invalid, "
                     f"{tally['guess']} still unknown{f', {left} left for next cycle' if left else ''}."
-                    + (f" No answer because: {why}." if why else ""))
+                    + (f" Notes: {why}." if why else ""))
     return tally["verified"]

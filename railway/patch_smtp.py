@@ -64,7 +64,7 @@ sub(F, '''    if status is None:
         # Verification couldn't decide''', '''    if status == "invalid":
         from sellbird import smtp_check
         try:
-            other, _ = await smtp_check.other_formats(state, first_name, last_name, candidate, other_people)
+            other, _ = await smtp_check.other_formats(state, first_name, last_name, candidate, other_people, env)
         except Exception as e:
             logger.debug(f"Other formats failed for {domain}: {e}")
             other = ""

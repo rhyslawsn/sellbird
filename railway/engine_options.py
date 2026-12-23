@@ -183,6 +183,11 @@ OPTIONS: dict[str, dict] = {
         "label": "Check addresses with the mail server",
         "help": "When no verifier key gives an answer, ask the company's mail server whether the address exists. Nothing is sent. Needs port 25 (Railway Pro).",
     },
+    "reoon_formats_per_person": {
+        "type": "int", "default": 3, "min": 0, "max": 5, "env": "SELLBIRD_REOON_FORMATS_PER_PERSON",
+        "label": "Reoon credits for other email formats",
+        "help": "When someone's address doesn't exist and their mail server won't talk to Sellbird, how many other formats to check with Reoon. Each uses one credit; it stops at the first that exists. 0 turns it off.",
+    },
     "email_recheck_per_cycle": {
         "type": "int", "default": 15, "min": 0, "max": 100, "env": "SELLBIRD_EMAIL_RECHECK_PER_CYCLE",
         "label": "Unsettled addresses to check per cycle",

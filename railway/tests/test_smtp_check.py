@@ -1,4 +1,6 @@
 import asyncio
+import time
+from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
@@ -134,7 +136,7 @@ async def test_later_cycles_keep_to_the_limit_and_skip_the_settled(people, monke
     monkeypatch.setattr(smtp_check, "probe", probe)
     await smtp_check.recheck(state, None)
     assert asked == []
-    monkeypatch.setattr(engine_options, "get", lambda name: 1 if name == "email_recheck_per_cycle" else True)
+    monkeypatch.setattr(engine_options, "get", lambda name: 1 if name == "email_recheck_per_cycle" else 3 if name == "reoon_formats_per_person" else True)
     await add("Bo", "Ray", "bo.ray@example.com")
     await add("Kit", "Orr", "kit.orr@example.com")
     await smtp_check.recheck(state, None)
@@ -147,3 +149,45 @@ async def test_a_new_person_gets_the_other_formats_too(people):
     assert (found.email, found.status) == ("jdoe@example.com", "verified")
     found = await email_finder.find_email("Jane", "Doe", "example.com", state=state, other_people=[("Jim", "Doe")])
     assert found.status != "verified"
+
+
+async def test_reoon_tries_formats_when_the_server_wont_talk(people, monkeypatch):
+    state, add = people
+    env = SimpleNamespace(reoon_api_key="k", zerobounce_api_key="")
+    asked = []
+
+    async def silent_server(emails, mx_host):
+        return {}
+
+    async def reoon(email, key):
+        asked.append(email)
+        return {"status": "safe" if email == "jdoe@example.com" else "invalid", "catch_all": False}
+    monkeypatch.setattr(smtp_check, "probe", silent_server)
+    monkeypatch.setattr(email_finder, "verify_reoon", reoon)
+    jane = await add("Jane", "Doe", "jane.doe@example.com")
+    zed = await add("Zed", "Orr", "zed.orr@other.example")
+    # Both were tried a moment ago without an answer: a new full pass takes them anyway.
+    async with state._connect() as db:
+        await db.execute("CREATE TABLE IF NOT EXISTS email_rechecks (prospect_id TEXT PRIMARY KEY, result TEXT, checked_at REAL)")
+        await db.executemany("INSERT INTO email_rechecks VALUES (?, 'guess', ?)", [(jane, time.time() - 60), (zed, time.time() - 60)])
+        await db.commit()
+    await smtp_check.recheck(state, env)
+    assert await seen(state, jane) == ("jdoe@example.com", "verified") and await seen(state, zed) == ("zed.orr@other.example", "invalid")
+    assert len([e for e in asked if e.endswith("other.example")]) == 4  # the address, then three formats
+    asked.clear()
+    await smtp_check.recheck(state, env)
+    assert asked == []
+
+
+async def test_running_out_of_credits_leaves_it_open(people, monkeypatch):
+    state, _ = people
+
+    async def nothing(*a):
+        return None
+
+    async def silent_server(emails, mx_host):
+        return {}
+    monkeypatch.setattr(smtp_check, "probe", silent_server)
+    monkeypatch.setattr(email_finder, "verify_reoon", nothing)
+    env = SimpleNamespace(reoon_api_key="k")
+    assert await smtp_check.other_formats(state, "Jane", "Doe", "jane.doe@example.com", env=env) == ("", "guess")
